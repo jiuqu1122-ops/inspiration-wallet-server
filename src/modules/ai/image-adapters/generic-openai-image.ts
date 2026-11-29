@@ -56,6 +56,7 @@ export const genericOpenAiImageAdapter: ImageModelAdapter = {
       ...configuredFields,
       ...config.requestParameters,
       ...(nativeTransparentPng ? { background: 'transparent', output_format: 'png' } : {}),
+      ...(input.outputFormat === 'gif' ? { output_format: 'gif' } : {}),
     };
     serializeConfiguredReferences(body, input.references, config, endpoint);
     return {

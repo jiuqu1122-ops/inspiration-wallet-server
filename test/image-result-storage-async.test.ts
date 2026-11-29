@@ -57,6 +57,22 @@ describe('foreground image persistence and background COS mirroring', () => {
     await removeStoredResult(stableUrl);
   });
 
+  it('preserves animated GIFs and rejects single-frame GIFs for animation requests', async () => {
+    const still = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
+    const animation = Buffer.concat([still.subarray(0, -1), still.subarray(19)]);
+    const gifUrl = (bytes: Buffer) => `data:image/gif;base64,${bytes.toString('base64')}`;
+    const gifContext = { ...context, requireAnimatedGif: true };
+    await expect(persistGeneratedImageResultLocally(gifUrl(still), 0, gifContext)).rejects.toThrow('GIF');
+    const stableUrl = await persistGeneratedImageResultLocally(gifUrl(animation), 0, gifContext);
+    try {
+      expect(stableUrl).toMatch(/\.gif$/);
+      const key = new URL(stableUrl).pathname.split('/').pop()!;
+      expect((await getImageResult(key))?.mime).toBe('image/gif');
+    } finally {
+      await removeStoredResult(stableUrl);
+    }
+  });
+
   it('deduplicates concurrent mirrors by stable result key', async () => {
     let releaseUpload!: (value: string) => void;
     const uploadPromise = new Promise<string>(resolve => { releaseUpload = resolve; });

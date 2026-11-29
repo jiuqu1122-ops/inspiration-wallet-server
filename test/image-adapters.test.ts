@@ -124,6 +124,15 @@ describe('image adapter registry', () => {
     });
   });
 
+  it('forwards GIF output to a compatible generic image route', () => {
+    for (const async of [false, true]) {
+      const prepared = prepareImageAdapterRequest(getImageModelAdapter('GENERIC_OPENAI_IMAGE'), input({
+        outputFormat: 'gif', adapterConfig: { async },
+      }));
+      expect(prepared?.body).toMatchObject({ output_format: 'gif' });
+    }
+  });
+
   it('builds Gemini Native generateContent with the exact route SKU and image config', () => {
     const prepared = prepareImageAdapterRequest(
       getImageModelAdapter('GEMINI_NATIVE_IMAGE'),

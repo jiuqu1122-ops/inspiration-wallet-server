@@ -110,7 +110,7 @@ const imageSchema = z.object({
   aspectRatio: imageAspectRatioSchema.default('1:1'),
   resolution: optionalString(20),
   quality: optionalString(32),
-  outputFormat: z.enum(['jpg', 'jpeg', 'png', 'webp']).default('jpg'),
+  outputFormat: z.enum(['jpg', 'jpeg', 'png', 'webp', 'gif']).default('jpg'),
   background: z.enum(['transparent']).nullish()
     .transform((value) => value ?? undefined),
   count: z.number().int().min(1).max(4).default(1),

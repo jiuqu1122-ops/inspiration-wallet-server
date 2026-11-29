@@ -49,7 +49,7 @@ export type ImageAdapterInput = {
   capabilities?: unknown;
   aspectRatio: string;
   count: number;
-  outputFormat: 'jpg' | 'jpeg' | 'png' | 'webp';
+  outputFormat: 'jpg' | 'jpeg' | 'png' | 'webp' | 'gif';
   background?: 'transparent';
   adapterConfig?: unknown;
 };

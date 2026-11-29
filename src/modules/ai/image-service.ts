@@ -381,6 +381,20 @@ export function imageRouteSupportsRequest<T extends {
   );
 }
 
+function supportsAnimatedGif(capabilities: unknown) {
+  const formats = normalizePublicModelCapabilities(capabilities).supportedOutputFormats;
+  return Array.isArray(formats) && formats.some(format => typeof format === 'string' && format.trim().toLowerCase() === 'gif');
+}
+
+function gifImageRouteSupportsRequest(
+  route: { channel?: { status: string } | null; adapterKey?: string | null; capabilitiesOverride?: unknown; metadata?: unknown },
+  managedRouting: boolean,
+) {
+  const override = normalizePublicModelCapabilities(effectiveRouteCapabilitiesOverride(route, managedRouting));
+  return route.channel?.status === 'ACTIVE' && route.adapterKey === 'GENERIC_OPENAI_IMAGE'
+    && (override.supportedOutputFormats === undefined || supportsAnimatedGif(override));
+}
+
 function effectiveRouteCapabilitiesOverride(
   route: { capabilitiesOverride?: unknown; metadata?: unknown },
   managedRouting: boolean,
@@ -474,7 +488,7 @@ export type ImageInput = {
   referenceSourceTypes?: ReferenceSourceType[];
   aspectRatio: string;
   resolution?: string | undefined;
-  outputFormat: 'jpg' | 'jpeg' | 'png' | 'webp';
+  outputFormat: 'jpg' | 'jpeg' | 'png' | 'webp' | 'gif';
   background?: 'transparent' | undefined;
   count: number;
 };
@@ -527,6 +541,7 @@ type ImageAdapterRouteContext = {
 };
 
 export type ImageResultPersistenceContext = {
+  requireAnimatedGif?: boolean;
   clientRequestId: string;
   canonicalModel: string;
   routeId: string | null;
@@ -1302,6 +1317,8 @@ export async function listWalletImageModels(
         channelId: true,
         channel: true,
         upstreamModelId: true,
+        adapterKey: true,
+        metadata: true,
         capabilitiesOverride: true,
         canonicalModel: {
           select: {
@@ -1344,9 +1361,21 @@ export async function listWalletImageModels(
   if (!providers.length && !videoProviders.length && !audioRoutes.length) {
     throw new CloudAiError('provider_unavailable', '当前没有可用的生图渠道', 503);
   }
+  const gifModelIds = new Set(routes.filter(route => {
+    const model = route.canonicalModel;
+    const managed = model?.routingMode === 'MANAGED';
+    return model?.modality === 'image' && supportsAnimatedGif(model.capabilities)
+      && routeCanReceiveTraffic(route) && gifImageRouteSupportsRequest(route, managed)
+      && imageRouteSupportsRequest(route, model.canonicalModelKey, undefined, undefined, managed);
+  }).map(route => route.canonicalModel!.canonicalModelKey));
   const publicModels = (publicCatalog?.models ?? []).filter(model => (
     model.modality === 'image' || model.modality === 'video' || model.modality === 'audio'
-  ));
+  )).map(model => {
+    if (model.modality !== 'image' || gifModelIds.has(model.id)) return model;
+    const formats = model.capabilities.supportedOutputFormats;
+    if (!Array.isArray(formats) || !supportsAnimatedGif(model.capabilities)) return model;
+    return { ...model, capabilities: { ...model.capabilities, supportedOutputFormats: formats.filter(format => String(format).toLowerCase() !== 'gif') } };
+  });
   const publicKeys = new Set(publicModels.map(model => `${model.modality}:${model.id}`));
   const aliasMap = new Map(publicModels.flatMap(model => model.aliases.map(alias => ([
     `${model.modality}:${catalogAliasKey(alias)}`,
@@ -3851,6 +3880,13 @@ export async function uploadStoredImageResultToStorage(
   throw new ImageResultPersistenceError(lastError);
 }
 
+async function assertAnimatedGif(source: string | Buffer) {
+  const metadata = await sharp(source, { limitInputPixels: 40_000_000 }).metadata().catch(() => null);
+  if (metadata?.format !== 'gif' || (metadata.pages ?? 0) < 2) {
+    throw new CloudAiError('invalid_animated_gif', '图片渠道没有返回可播放的多帧 GIF。', 502);
+  }
+}
+
 export async function persistGeneratedImageResultLocally(
   source: string,
   index = 0,
@@ -3859,7 +3895,12 @@ export async function persistGeneratedImageResultLocally(
   const trimmed = source.trim();
   if (isStoredImageResultUrl(trimmed)) {
     const key = new URL(trimmed).pathname.split('/').filter(Boolean).pop();
-    if (key && await getImageResult(key)) return trimmed;
+    const stored = key ? await getImageResult(key) : null;
+    if (stored) {
+      if (context.requireAnimatedGif) await assertAnimatedGif(stored.path);
+      return trimmed;
+    }
+    if (context.requireAnimatedGif) throw new Error('GIF 原件不可用，无法确认动画内容。');
     // A receipt-only stable URL remains readable through the local fallback
     // route. It is already a durable API result and must not trigger a new
     // generation or a second charge.
@@ -3869,9 +3910,10 @@ export async function persistGeneratedImageResultLocally(
   if (/^data:image\//i.test(trimmed)) {
     return withImageResultDownloadLogging(context, index, async () => {
       const inline = dataUrlImageBytes(trimmed, MAX_GENERATED_IMAGE_BYTES);
+      if (context.requireAnimatedGif) await assertAnimatedGif(Buffer.from(inline.bytes.buffer, inline.bytes.byteOffset, inline.bytes.byteLength));
       return createImageResultFromResponse(new Response(inline.bytes, {
         headers: {
-          'content-type': inline.mime,
+          'content-type': context.requireAnimatedGif ? 'image/gif' : inline.mime,
           'content-length': String(inline.bytes.byteLength),
         },
       }));
@@ -3886,7 +3928,8 @@ export async function persistGeneratedImageResultLocally(
       () => stagePublicGeneratedImageResult(trimmed, index),
     );
     if (!staged.path) throw new Error('generated image local persistence did not create a file');
-    const stableUrl = await createImageResultFromFile(staged.path, staged.mime);
+    if (context.requireAnimatedGif) await assertAnimatedGif(staged.path);
+    const stableUrl = await createImageResultFromFile(staged.path, context.requireAnimatedGif ? 'image/gif' : staged.mime);
     try {
       await imageResultFallbackStore.rememberVerifiedSource(trimmed, staged.mime, stableUrl);
     } catch (error) {
@@ -3912,7 +3955,7 @@ async function persistGeneratedImageResultLocallyWithFallback(
     // Keep the established receipt fallback for a provider URL that cannot be
     // downloaded locally. This is delivery recovery only; it never re-posts or
     // changes wallet billing, and it is not eligible for a COS mirror.
-    if ((error as { code?: string })?.code === 'IMAGE_DOWNLOAD_TOO_LARGE'
+    if (context.requireAnimatedGif || (error as { code?: string })?.code === 'IMAGE_DOWNLOAD_TOO_LARGE'
       || /^data:image\//i.test(source.trim())
       || isStoredImageResultUrl(source.trim())) throw error;
     console.warn('[image_result_persistence_fallback_attempt]', {
@@ -4022,6 +4065,7 @@ export async function persistGeneratedImageResultsAndScheduleMirrors(
     });
     return delivered;
   }
+  if (context.requireAnimatedGif && firstError instanceof CloudAiError) throw firstError;
   if (images.length) throw firstError instanceof ImageResultPersistenceError
     ? firstError : new ImageResultPersistenceError(firstError);
   return [];
@@ -6865,6 +6909,7 @@ async function generateImagesFromProvider(
   const upstreamCompletedAt = Date.now();
   const boundedProviderImages = boundProviderImageResults(providerImages, imageResultLimit(effectiveInput.imageCapabilities, effectiveInput.count));
   const persistenceContext: ImageResultPersistenceContext = {
+    requireAnimatedGif: effectiveInput.outputFormat === 'gif',
     clientRequestId: effectiveInput.clientRequestId,
     canonicalModel: adapterRoute?.canonicalModelKey ?? effectiveInput.model,
     routeId: adapterRoute?.routeId ?? null,
@@ -7031,8 +7076,13 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
     )) {
     throw new CloudAiError('invalid_request', '所选模型不支持该请求分辨率', 400);
   }
+  const gifRequested = input.outputFormat === 'gif';
+  if (gifRequested && (input.background === 'transparent' || !supportsAnimatedGif(catalogResolution?.model.capabilities))) {
+    throw new CloudAiError('gif_model_not_available', '请选择已配置 GIF 输出的图片模型。透明背景选项仅用于 PNG。', 400);
+  }
   const compatibleCatalogRoutes = catalogResolution?.enabledRoutes.filter(route => (
-    imageRouteSupportsRequest(
+    (!gifRequested || gifImageRouteSupportsRequest(route, managedRouting))
+    && imageRouteSupportsRequest(
       route,
       canonicalModelKey,
       validatedInput.resolution,
@@ -7049,6 +7099,9 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
       '所选渠道不支持该模型的请求分辨率',
       400,
     );
+  }
+  if (gifRequested && compatibleCatalogRoutes.length === 0) {
+    throw new CloudAiError('gif_route_not_available', '该图片模型当前没有可用的 GIF 路由。', 503);
   }
   if (managedRouting && compatibleCatalogRoutes.length === 0) {
     throw new ModelCatalogError(
@@ -7119,6 +7172,7 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
       resolution: reservationInput.resolution ?? '2k',
       count: primaryFileRoute ? 1 : imageResultLimit(validatedInput.imageCapabilities, validatedInput.count),
       ...(primaryFileRoute ? { submissionMode: 'multipart_image_array' } : {}),
+      ...(gifRequested ? { outputFormat: 'gif' } : {}),
       ...(primaryRoute?.adapterKey === 'GENERIC_OPENAI_IMAGE' && imageAdapterConfig(primaryRoute.adapterConfig).enableTaskOperations
         ? { operation: imageAdapterConfig(primaryRoute.adapterConfig).requestParameters!.operation!,
           speed: imageAdapterConfig(primaryRoute.adapterConfig).requestParameters!.speed! } : {}),
@@ -7583,7 +7637,7 @@ async function resumeWalletImageGeneration(prisma: PrismaClient, userId: string,
   const input: ImageInput = {
     userId, clientRequestId, model: snapshot.canonicalModelKey, prompt: '', inputImages: [],
     aspectRatio: '1:1', resolution: typeof snapshot.request.resolution === 'string' ? snapshot.request.resolution : undefined,
-    outputFormat: 'png', count: resultLimit,
+    outputFormat: snapshot.request.outputFormat === 'gif' ? 'gif' : 'png', count: resultLimit,
   };
   const recoveryIdentity = { taskId: identity?.taskId ?? '', statusUrl: identity?.statusUrl ?? '',
     resultUrl: identity?.resultUrl || directImageSources[0] || '' };
@@ -7607,6 +7661,7 @@ async function resumeWalletImageGeneration(prisma: PrismaClient, userId: string,
     const images = await persistGeneratedImageResultsAndScheduleMirrors(sources, provider.name, {
       clientRequestId, canonicalModel: snapshot.canonicalModelKey, routeId: route.id,
       providerId: provider.id, adapterKey: route.adapterKey || 'LEGACY',
+      requireAnimatedGif: input.outputFormat === 'gif',
     });
     if (!images.length) throw new ImageTaskRecoveryRequiredError(recoveryIdentity, 'result', 'result_not_ready');
     if (imageOperationContext) {

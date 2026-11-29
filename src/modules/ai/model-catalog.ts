@@ -288,7 +288,7 @@ export function normalizeModelCapabilities(value: Prisma.InputJsonValue): Prisma
   for (const key of ['supportsLayerSplit', 'supportsInteractiveEdit', 'supportsVision']) {
     if (source[key] !== undefined && typeof source[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }
-  const normalizeStrings = (key: 'supportedResolutions' | 'supportedAspectRatios', pattern: RegExp) => {
+  const normalizeStrings = (key: 'supportedResolutions' | 'supportedAspectRatios' | 'supportedOutputFormats', pattern: RegExp) => {
     const candidate = source[key];
     if (candidate === undefined) return;
     if (!Array.isArray(candidate)) throw new Error(`${key} must be an array`);
@@ -307,6 +307,7 @@ export function normalizeModelCapabilities(value: Prisma.InputJsonValue): Prisma
   if (source.outputMode !== undefined && source.outputMode !== 'single_asset' && source.outputMode !== 'multiple_assets') throw new Error('Invalid outputMode');
   if (source.billingMode !== undefined && source.billingMode !== 'per_request' && source.billingMode !== 'per_image') throw new Error('Invalid billingMode');
   if (source.maxOutputImages !== undefined && (!Number.isSafeInteger(source.maxOutputImages) || Number(source.maxOutputImages) < 1 || Number(source.maxOutputImages) > 16)) throw new Error('Invalid maxOutputImages');
+  normalizeStrings('supportedOutputFormats', /^[a-z0-9][a-z0-9.+/-]{0,31}$/);
   normalizeStrings('supportedResolutions', /^[a-z0-9][a-z0-9._+-]{0,31}$/);
   normalizeStrings('supportedAspectRatios', /^[1-9]\d{0,4}:[1-9]\d{0,4}$/);
   if (source.supportedDurations !== undefined) {
