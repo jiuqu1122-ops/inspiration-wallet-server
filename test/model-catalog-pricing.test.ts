@@ -1118,6 +1118,39 @@ describe('catalog exposure and upstream discovery safety', () => {
     });
   });
 
+  it.each(['HEALTHY', 'UNAVAILABLE'])('publishes consistent GIF formats in the canvas catalog for a %s route', async healthStatus => {
+    const model = {
+      canonicalModelKey: 'gpt-image-2-5', displayName: 'Custom high', modality: 'image',
+      enabled: true, visible: true, status: 'PUBLISHED', routingMode: 'MANAGED', aliases: [],
+      capabilities: { supportedOutputFormats: ['jpg', 'png'] },
+    };
+    const channel = {
+      id: 'gif-channel', name: 'fixture', kind: 'NEW_API', status: 'ACTIVE',
+      capabilities: ['IMAGE_GPT'], baseUrl: 'https://8.8.8.8',
+      encryptedSecrets: encryptProviderSecrets({ apiKey: 'sk-test', headers: {} }),
+    };
+    const route = {
+      canonicalModel: model, channelId: channel.id, channel, upstreamModelId: 'gpt-image-2.5-high',
+      enabled: true, upstreamAvailable: true, healthStatus, adapterKey: 'GPT_IMAGE',
+      capabilitiesOverride: { supportedOutputFormats: ['jpg', 'png', 'gif'] },
+      metadata: { capabilitiesOverrideSource: 'MANUAL' },
+    };
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [] }), {
+      status: 200, headers: { 'content-type': 'application/json' },
+    })));
+    const prisma = {
+      $transaction: vi.fn(async () => true),
+      aiModel: { findMany: vi.fn(async () => [model]) },
+      aiProviderChannel: { findMany: vi.fn(async () => []) },
+      aiModelRoute: { findMany: vi.fn(async () => [route]) },
+      aiUsageModelBinding: { findMany: vi.fn(async () => []) },
+    } as unknown as PrismaClient;
+    const expected = healthStatus === 'HEALTHY' ? ['jpg', 'png', 'gif'] : ['jpg', 'png'];
+    const listed = await listWalletImageModels(prisma);
+    expect(listed.catalog?.find(row => row.id === model.canonicalModelKey)?.capabilities.supportedOutputFormats).toEqual(expected);
+    expect(listed.channels?.[0]?.modelCapabilities[model.canonicalModelKey]?.supportedOutputFormats).toEqual(expected);
+  });
+
   it('keeps the legacy Chat and Image/Video model response shapes available', async () => {
     const baseProvider = {
       id: 'provider-legacy',

@@ -30,6 +30,7 @@ import {
   generateUselgGeminiImages,
   generateNewApiImages,
   getWalletImageGenerationByRequest,
+  gifImageRouteSupportsRequest,
   imageCapabilityForModel,
   imageRouteSupportsRequest,
   imageUnitCredits,
@@ -92,6 +93,25 @@ import { storageService } from '../src/modules/storage/service.js';
 import { encryptProviderSecrets } from '../src/lib/provider-secrets.js';
 import { metasoMiniMaxDispatcher } from '../src/modules/providers/metaso-transport.js';
 import { imageRouteExecutionMode } from '../src/modules/ai/image-execution.js';
+
+describe('GIF image route capabilities', () => {
+  const staticFormats = { supportedOutputFormats: ['jpg', 'png'] };
+  const route = {
+    adapterKey: 'GPT_IMAGE', channel: { kind: 'NEW_API', status: 'ACTIVE' },
+    capabilitiesOverride: { supportedOutputFormats: ['jpg', 'png', 'gif'] },
+    metadata: { capabilitiesOverrideSource: 'MANUAL' },
+  };
+  it('honors an explicit GIF route even when the base model lists static formats', () => {
+    expect(gifImageRouteSupportsRequest(route, staticFormats, true)).toBe(true);
+    expect(gifImageRouteSupportsRequest({ ...route, adapterKey: 'LEGACY' }, staticFormats, true)).toBe(true);
+    expect(gifImageRouteSupportsRequest({ ...route, metadata: {} }, staticFormats, true)).toBe(false);
+    expect(gifImageRouteSupportsRequest({ ...route, adapterKey: 'GEMINI_NATIVE_IMAGE' }, staticFormats, true)).toBe(false);
+    expect(gifImageRouteSupportsRequest({ ...route, capabilitiesOverride: staticFormats }, route.capabilitiesOverride, true)).toBe(false);
+  });
+  it('serializes GIF for the declared NewAPI image protocol', () => {
+    expect(newApiImageRequestParams('gpt-image-2.5-high', 1, '2048x1152', '2K', 'gif')).toMatchObject({ output_format: 'gif' });
+  });
+});
 
 describe('Mikoto Seedance model mapping', () => {
   it('does not fall back to another provider when MiniMax is explicitly requested', async () => {

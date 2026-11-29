@@ -386,13 +386,29 @@ function supportsAnimatedGif(capabilities: unknown) {
   return Array.isArray(formats) && formats.some(format => typeof format === 'string' && format.trim().toLowerCase() === 'gif');
 }
 
-function gifImageRouteSupportsRequest(
-  route: { channel?: { status: string } | null; adapterKey?: string | null; capabilitiesOverride?: unknown; metadata?: unknown },
+export function gifImageRouteSupportsRequest(
+  route: { channel?: { status: string; kind?: string } | null; adapterKey?: string | null; capabilitiesOverride?: unknown; metadata?: unknown },
+  modelCapabilities: unknown,
   managedRouting: boolean,
 ) {
+  if (route.channel?.status !== 'ACTIVE') return false;
+  const adapter = route.adapterKey || 'LEGACY';
+  const forwardsOutputFormat = adapter === 'GENERIC_OPENAI_IMAGE'
+    || (route.channel.kind === 'NEW_API' && ['GPT_IMAGE', 'LEGACY'].includes(adapter));
   const override = normalizePublicModelCapabilities(effectiveRouteCapabilitiesOverride(route, managedRouting));
-  return route.channel?.status === 'ACTIVE' && route.adapterKey === 'GENERIC_OPENAI_IMAGE'
-    && (override.supportedOutputFormats === undefined || supportsAnimatedGif(override));
+  return forwardsOutputFormat && supportsAnimatedGif(
+    override.supportedOutputFormats === undefined ? modelCapabilities : override,
+  );
+}
+
+function projectGifFormat(capabilities: ReturnType<typeof normalizePublicModelCapabilities>, available: boolean) {
+  if (supportsAnimatedGif(capabilities) === available) return capabilities;
+  const existingFormats = Array.isArray(capabilities.supportedOutputFormats)
+    ? capabilities.supportedOutputFormats : ['jpg', 'png'];
+  const formats = existingFormats.filter((format: unknown): format is string => (
+    typeof format === 'string' && format.trim().toLowerCase() !== 'gif'
+  ));
+  return { ...capabilities, supportedOutputFormats: available ? [...formats, 'gif'] : formats };
 }
 
 function effectiveRouteCapabilitiesOverride(
@@ -1361,21 +1377,20 @@ export async function listWalletImageModels(
   if (!providers.length && !videoProviders.length && !audioRoutes.length) {
     throw new CloudAiError('provider_unavailable', '当前没有可用的生图渠道', 503);
   }
-  const gifModelIds = new Set(routes.filter(route => {
+  const gifRoutes = routes.filter(route => {
     const model = route.canonicalModel;
     const managed = model?.routingMode === 'MANAGED';
-    return model?.modality === 'image' && supportsAnimatedGif(model.capabilities)
-      && routeCanReceiveTraffic(route) && gifImageRouteSupportsRequest(route, managed)
+    return model?.modality === 'image'
+      && routeCanReceiveTraffic(route) && gifImageRouteSupportsRequest(route, model.capabilities, managed)
       && imageRouteSupportsRequest(route, model.canonicalModelKey, undefined, undefined, managed);
-  }).map(route => route.canonicalModel!.canonicalModelKey));
+  });
+  const gifModelIds = new Set(gifRoutes.map(route => route.canonicalModel!.canonicalModelKey));
+  const gifChannelModels = new Set(gifRoutes.map(route => `${route.channelId}:${route.canonicalModel!.canonicalModelKey}`));
   const publicModels = (publicCatalog?.models ?? []).filter(model => (
     model.modality === 'image' || model.modality === 'video' || model.modality === 'audio'
-  )).map(model => {
-    if (model.modality !== 'image' || gifModelIds.has(model.id)) return model;
-    const formats = model.capabilities.supportedOutputFormats;
-    if (!Array.isArray(formats) || !supportsAnimatedGif(model.capabilities)) return model;
-    return { ...model, capabilities: { ...model.capabilities, supportedOutputFormats: formats.filter(format => String(format).toLowerCase() !== 'gif') } };
-  });
+  )).map(model => model.modality !== 'image' ? model : ({
+    ...model, capabilities: projectGifFormat(model.capabilities, gifModelIds.has(model.id)),
+  }));
   const publicKeys = new Set(publicModels.map(model => `${model.modality}:${model.id}`));
   const aliasMap = new Map(publicModels.flatMap(model => model.aliases.map(alias => ([
     `${model.modality}:${catalogAliasKey(alias)}`,
@@ -1425,15 +1440,15 @@ export async function listWalletImageModels(
       && route.canonicalModel.visible
       && route.canonicalModel.status === 'PUBLISHED'
       && routeMatchesChannelCapability(route, modality))
-    .map(route => [
-      route.canonicalModel!.canonicalModelKey,
-      normalizePublicModelCapabilities(withGptImage2DimensionCapabilities(
-        route.capabilitiesOverride ?? route.canonicalModel!.capabilities,
-        route.canonicalModel!.canonicalModelKey,
-        route.canonicalModel!.displayName,
-        route.upstreamModelId,
-      )),
-    ]));
+    .map(route => {
+      const model = route.canonicalModel!;
+      const capabilities = normalizePublicModelCapabilities(withGptImage2DimensionCapabilities(
+        route.capabilitiesOverride ?? model.capabilities, model.canonicalModelKey, model.displayName, route.upstreamModelId,
+      ));
+      return [model.canonicalModelKey, modality === 'image'
+        ? projectGifFormat(capabilities, gifChannelModels.has(`${channelId}:${model.canonicalModelKey}`))
+        : capabilities];
+    }));
   const channels = await Promise.all(providers.map(async (provider) => {
     try {
       await assertPublicProviderUrl(provider.baseUrl);
@@ -2218,6 +2233,7 @@ export function newApiImageRequestParams(
       aspect_ratio: ratio,
       output_resolution: resolutionLabel,
       image_size: resolutionLabel,
+      ...(outputFormat === 'gif' ? { output_format: 'gif' } : {}),
       ...(transparentPng ? { output_format: 'png', background: 'transparent' } : {}),
     };
   }
@@ -2231,6 +2247,7 @@ export function newApiImageRequestParams(
     size,
     ...(!usesExactGptImage2Size ? { aspect_ratio: ratio } : {}),
     ...(family === 'gpt-image-2' ? { quality: 'medium' } : {}),
+    ...(outputFormat === 'gif' ? { output_format: 'gif' } : {}),
     ...(transparentPng ? {
       output_format: 'png',
       // Legacy GPT Image 2 does not reliably support native alpha. Sending
@@ -7077,11 +7094,11 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
     throw new CloudAiError('invalid_request', '所选模型不支持该请求分辨率', 400);
   }
   const gifRequested = input.outputFormat === 'gif';
-  if (gifRequested && (input.background === 'transparent' || !supportsAnimatedGif(catalogResolution?.model.capabilities))) {
-    throw new CloudAiError('gif_model_not_available', '请选择已配置 GIF 输出的图片模型。透明背景选项仅用于 PNG。', 400);
+  if (gifRequested && input.background === 'transparent') {
+    throw new CloudAiError('invalid_request', '透明背景选项仅用于 PNG。', 400);
   }
   const compatibleCatalogRoutes = catalogResolution?.enabledRoutes.filter(route => (
-    (!gifRequested || gifImageRouteSupportsRequest(route, managedRouting))
+    (!gifRequested || gifImageRouteSupportsRequest(route, catalogResolution.model.capabilities, managedRouting))
     && imageRouteSupportsRequest(
       route,
       canonicalModelKey,
