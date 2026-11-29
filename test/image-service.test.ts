@@ -104,12 +104,24 @@ describe('GIF image route capabilities', () => {
   it('honors an explicit GIF route even when the base model lists static formats', () => {
     expect(gifImageRouteSupportsRequest(route, staticFormats, true)).toBe(true);
     expect(gifImageRouteSupportsRequest({ ...route, adapterKey: 'LEGACY' }, staticFormats, true)).toBe(true);
-    expect(gifImageRouteSupportsRequest({ ...route, metadata: {} }, staticFormats, true)).toBe(false);
+    expect(gifImageRouteSupportsRequest({ ...route, metadata: {} }, staticFormats, true)).toBe(true);
+    expect(gifImageRouteSupportsRequest({
+      ...route, metadata: { capabilitiesOverrideSource: 'INHERIT' },
+    }, staticFormats, true)).toBe(false);
     expect(gifImageRouteSupportsRequest({ ...route, adapterKey: 'GEMINI_NATIVE_IMAGE' }, staticFormats, true)).toBe(false);
     expect(gifImageRouteSupportsRequest({ ...route, capabilitiesOverride: staticFormats }, route.capabilitiesOverride, true)).toBe(false);
   });
   it('serializes GIF for the declared NewAPI image protocol', () => {
     expect(newApiImageRequestParams('gpt-image-2.5-high', 1, '2048x1152', '2K', 'gif')).toMatchObject({ output_format: 'gif' });
+  });
+  it('allows USELG GPT Image routes that use the Images API', () => {
+    const channel = { kind: 'USELG', status: 'ACTIVE' };
+    const gpt = { ...route, channel, upstreamModelId: 'gpt-image-2.5-high' };
+    expect(gifImageRouteSupportsRequest(gpt, staticFormats, true)).toBe(true);
+    expect(gifImageRouteSupportsRequest({ ...gpt, adapterKey: 'LEGACY' }, staticFormats, true)).toBe(true);
+    expect(gifImageRouteSupportsRequest({
+      ...gpt, adapterKey: 'LEGACY', upstreamModelId: 'gemini-3.1-flash-image-preview',
+    }, staticFormats, true)).toBe(false);
   });
 });
 

@@ -387,15 +387,29 @@ function supportsAnimatedGif(capabilities: unknown) {
 }
 
 export function gifImageRouteSupportsRequest(
-  route: { channel?: { status: string; kind?: string } | null; adapterKey?: string | null; capabilitiesOverride?: unknown; metadata?: unknown },
+  route: {
+    channel?: { status: string; kind?: string } | null;
+    adapterKey?: string | null;
+    upstreamModelId?: string;
+    capabilitiesOverride?: unknown;
+    metadata?: unknown;
+  },
   modelCapabilities: unknown,
   managedRouting: boolean,
 ) {
   if (route.channel?.status !== 'ACTIVE') return false;
-  const adapter = route.adapterKey || 'LEGACY';
+  const adapter = route.adapterKey?.trim() || 'LEGACY';
+  const usesLegacyImagesApi = route.channel.kind === 'NEW_API'
+    || (route.channel.kind === 'USELG'
+      && (adapter === 'GPT_IMAGE' || newApiImageFamily(route.upstreamModelId ?? '') === 'gpt-image-2'));
   const forwardsOutputFormat = adapter === 'GENERIC_OPENAI_IMAGE'
-    || (route.channel.kind === 'NEW_API' && ['GPT_IMAGE', 'LEGACY'].includes(adapter));
-  const override = normalizePublicModelCapabilities(effectiveRouteCapabilitiesOverride(route, managedRouting));
+    || (usesLegacyImagesApi && ['GPT_IMAGE', 'LEGACY'].includes(adapter));
+  // Discovery can declare a format on the route even when the logical model
+  // only describes the static formats common to all of its routes.
+  const routeCapabilities = managedRouting && routeCapabilityOverrideSource(route.metadata) === 'INHERIT'
+    ? undefined
+    : route.capabilitiesOverride;
+  const override = normalizePublicModelCapabilities(routeCapabilities);
   return forwardsOutputFormat && supportsAnimatedGif(
     override.supportedOutputFormats === undefined ? modelCapabilities : override,
   );
@@ -416,12 +430,14 @@ function effectiveRouteCapabilitiesOverride(
   managedRouting: boolean,
 ) {
   if (!managedRouting) return route.capabilitiesOverride;
-  const metadata = route.metadata && typeof route.metadata === 'object' && !Array.isArray(route.metadata)
-    ? route.metadata as Record<string, unknown>
-    : {};
-  return metadata.capabilitiesOverrideSource === 'MANUAL'
+  return routeCapabilityOverrideSource(route.metadata) === 'MANUAL'
     ? route.capabilitiesOverride
     : undefined;
+}
+
+function routeCapabilityOverrideSource(metadata: unknown) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return undefined;
+  return (metadata as Record<string, unknown>).capabilitiesOverrideSource;
 }
 
 function capabilitiesSupportImageAspectRatio(

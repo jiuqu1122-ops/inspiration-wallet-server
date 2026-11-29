@@ -1118,14 +1118,19 @@ describe('catalog exposure and upstream discovery safety', () => {
     });
   });
 
-  it.each(['HEALTHY', 'UNAVAILABLE'])('publishes consistent GIF formats in the canvas catalog for a %s route', async healthStatus => {
+  it.each([
+    ['HEALTHY', 'MANUAL', true],
+    ['HEALTHY', undefined, true],
+    ['HEALTHY', 'INHERIT', false],
+    ['UNAVAILABLE', undefined, false],
+  ])('publishes consistent GIF formats for a %s route with %s capabilities', async (healthStatus, capabilitiesOverrideSource, supportsGif) => {
     const model = {
       canonicalModelKey: 'gpt-image-2-5', displayName: 'Custom high', modality: 'image',
       enabled: true, visible: true, status: 'PUBLISHED', routingMode: 'MANAGED', aliases: [],
       capabilities: { supportedOutputFormats: ['jpg', 'png'] },
     };
     const channel = {
-      id: 'gif-channel', name: 'fixture', kind: 'NEW_API', status: 'ACTIVE',
+      id: 'gif-channel', name: 'fixture', kind: 'USELG', status: 'ACTIVE',
       capabilities: ['IMAGE_GPT'], baseUrl: 'https://8.8.8.8',
       encryptedSecrets: encryptProviderSecrets({ apiKey: 'sk-test', headers: {} }),
     };
@@ -1133,7 +1138,7 @@ describe('catalog exposure and upstream discovery safety', () => {
       canonicalModel: model, channelId: channel.id, channel, upstreamModelId: 'gpt-image-2.5-high',
       enabled: true, upstreamAvailable: true, healthStatus, adapterKey: 'GPT_IMAGE',
       capabilitiesOverride: { supportedOutputFormats: ['jpg', 'png', 'gif'] },
-      metadata: { capabilitiesOverrideSource: 'MANUAL' },
+      metadata: capabilitiesOverrideSource ? { capabilitiesOverrideSource } : {},
     };
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [] }), {
       status: 200, headers: { 'content-type': 'application/json' },
@@ -1145,7 +1150,7 @@ describe('catalog exposure and upstream discovery safety', () => {
       aiModelRoute: { findMany: vi.fn(async () => [route]) },
       aiUsageModelBinding: { findMany: vi.fn(async () => []) },
     } as unknown as PrismaClient;
-    const expected = healthStatus === 'HEALTHY' ? ['jpg', 'png', 'gif'] : ['jpg', 'png'];
+    const expected = supportsGif ? ['jpg', 'png', 'gif'] : ['jpg', 'png'];
     const listed = await listWalletImageModels(prisma);
     expect(listed.catalog?.find(row => row.id === model.canonicalModelKey)?.capabilities.supportedOutputFormats).toEqual(expected);
     expect(listed.channels?.[0]?.modelCapabilities[model.canonicalModelKey]?.supportedOutputFormats).toEqual(expected);
