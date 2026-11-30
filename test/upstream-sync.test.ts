@@ -42,6 +42,66 @@ afterEach(() => {
 });
 
 describe('upstream model modality inference', () => {
+  it('syncs a saved Bigmodel chat channel with the legacy IMAGE default into the chat catalog', async () => {
+    const channel = { ...provider('BIGMODEL', ['IMAGE']), defaultModel: 'gpt-6.1-sol' };
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+      data: [{ id: 'gpt-6.1-sol' }, { id: 'custom-chat-alias' }, { id: 'gpt-image-2' }],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    const upsert = vi.fn();
+    const prisma = {
+      aiProviderChannel: { findUnique: vi.fn(async () => channel) },
+      aiModelRoute: { findFirst: vi.fn(async () => null) },
+      aiModel: { findUnique: vi.fn(async () => null) },
+      aiModelAlias: { findUnique: vi.fn(async () => null) },
+      aiUpstreamDiscovery: { findUnique: vi.fn(async () => null), upsert },
+    } as unknown as PrismaClient;
+    await expect(syncUpstreamModels(prisma, channel.id)).resolves.toMatchObject({ discovered: 3, unmapped: 3 });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://8.8.8.8/v1/models', expect.anything());
+    const headers = new Headers(fetchMock.mock.calls[0]?.[1].headers);
+    expect(headers.get('authorization')).toBe('Bearer sk-test');
+    expect(headers.has('x-goog-api-key')).toBe(false);
+    expect(upsert.mock.calls.map(([args]) => [args.create.upstreamModelId, args.create.suggestedModality, args.create.metadata.adapter]))
+      .toEqual([['gpt-6.1-sol', 'chat', 'openai'], ['custom-chat-alias', 'chat', 'openai'], ['gpt-image-2', 'image', 'openai']]);
+  });
+
+  it('combines explicitly configured Bigmodel catalogs and lists shared IDs once', async () => {
+    const channel = provider('BIGMODEL', ['LLM', 'IMAGE_NANO_BANANA']);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 'model-a' }] }))
+      .mockResolvedValueOnce(Response.json({ models: [{ name: 'models/model-a' }, { name: 'models/model-b' }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const models = await upstreamAdapterFor(channel).listModels(channel);
+    expect(models.map(m => [m.upstreamModelId, m.modality])).toEqual([['model-a', 'chat'], ['model-b', 'image']]);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual(['https://8.8.8.8/v1/models', 'https://8.8.8.8/v1beta/models']);
+    expect(new Headers(fetchMock.mock.calls[1]?.[1].headers).get('x-goog-api-key')).toBe('sk-test');
+  });
+
+  it('stops a mixed Bigmodel sync before persisting a partial catalog', async () => {
+    const channel = provider('BIGMODEL', ['LLM', 'IMAGE_NANO_BANANA']);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 'gpt-6.1-sol' }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 503 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const prisma = { aiProviderChannel: { findUnique: vi.fn(async () => channel) } } as unknown as PrismaClient;
+    await expect(syncUpstreamModels(prisma, channel.id)).rejects.toThrow('HTTP 503 (/v1beta/models)');
+  });
+
+  it('falls back for an untyped Bigmodel key on a protocol rejection, but stops on authentication failure', async () => {
+    const channel = provider('BIGMODEL', ['IMAGE']);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 'gpt-6.1-sol' }] }))
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    vi.stubGlobal('fetch', fetchMock);
+    const adapter = upstreamAdapterFor(channel);
+    await expect(adapter.listModels(channel)).resolves.toMatchObject([{ modality: 'chat', metadata: { adapter: 'openai' } }]);
+    await expect(adapter.listModels(channel)).rejects.toThrow('HTTP 401 (/v1beta/models)');
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://8.8.8.8/v1beta/models', 'https://8.8.8.8/v1/models', 'https://8.8.8.8/v1beta/models',
+    ]);
+  });
+
   it.each(['https://metaso.cn', 'https://metaso.cn/api/minimax'])(
     'syncs the Metaso H3 model through the IPv4 account probe at %s', async baseUrl => {
       const channel = { ...provider('MINIMAX', ['VIDEO_MINIMAX']), baseUrl };

@@ -11,6 +11,9 @@ import {
   type ProviderSecrets,
 } from '../../lib/provider-secrets.js';
 import { buildFailureDiagnostic } from '../ai/failure-diagnostic.js';
+import {
+  bigmodelChatDefault, isLikelyTextModel, isNativeBigmodelImageCapability, modelCatalogEntries, modelCatalogPlan, readModelCatalogs,
+} from './model-catalog.js';
 import { metasoMiniMaxDispatcher } from './metaso-transport.js';
 import {
   assertPublicProviderUrl,
@@ -340,7 +343,7 @@ async function providerGet(
     });
     const body = await readLimitedBody(response);
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}: ${responsePreview(body, secrets) || 'empty response'}`);
+      throw Object.assign(new Error(`HTTP ${response.status}: ${responsePreview(body, secrets) || 'empty response'}`), { status: response.status });
     }
     return JSON.parse(body) as unknown;
   } catch (error) {
@@ -576,7 +579,9 @@ export async function getProviderBalance(prisma: PrismaClient, providerId: strin
         ? [{ name: 'Metaso /v2/credits/balance', path: minimaxH3EndpointPath(provider.baseUrl, '/v2/credits/balance') }]
         : [{ name: 'MiniMax video endpoint', path: minimaxH3StatusPath(provider.baseUrl, 'probe') }]
     : provider.kind === 'BIGMODEL'
-      ? [{ name: 'Bigmodel /v1beta/models', path: '/v1beta/models', headers: { 'x-goog-api-key': secrets.apiKey } }]
+      ? modelCatalogPlan(provider).paths.map(path => ({
+        name: `Bigmodel ${path}`, path, ...(path === '/v1beta/models' ? { headers: { 'x-goog-api-key': secrets.apiKey } } : {}),
+      }))
     : provider.kind === 'OPENAI_COMPATIBLE'
       ? [{ name: 'OpenAI-compatible /v1/models', path: '/v1/models' }]
     : [
@@ -601,7 +606,7 @@ export async function getProviderBalance(prisma: PrismaClient, providerId: strin
           : { headers: candidateHeaders, dispatcher: metaso ? metasoMiniMaxDispatcher : undefined },
       );
       const result = normalizeProviderBalance(provider.kind, candidate.name, value);
-      if (result.available) return result;
+      if (result.available || provider.kind === 'BIGMODEL') return result;
       reachableResult = result;
     } catch (error) {
       if (provider.kind === 'MINIMAX' && !metaso
@@ -620,12 +625,8 @@ export async function getProviderBalance(prisma: PrismaClient, providerId: strin
   );
 }
 
-function modelIds(value: unknown) {
-  if (!value || typeof value !== 'object') return [];
-  const record = value as Record<string, unknown>;
-  const data: unknown = record.data ?? record.models;
-  if (!Array.isArray(data)) return [];
-  return data
+function modelIds(entries: unknown[]) {
+  return entries
     .map((item: unknown) => {
       if (typeof item === 'string') return item;
       if (!item || typeof item !== 'object') return null;
@@ -636,57 +637,6 @@ function modelIds(value: unknown) {
     .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
     .map(id => id.trim())
     .slice(0, 50);
-}
-
-const NON_TEXT_MODEL_PATTERN = /(?:^|[-_/.\s])(?:embeddings?|embed|rerank|re-rank|image|images|imagen|img2|flux|sdxl|stable[-_.\s]?diffusion|dall[-_.\s]?e|recraft|ideogram|midjourney|seedream|nano[-_.\s]?banana|video|sora|veo|kling|seedance|tts|speech|whisper|transcrib(?:e|er)|transcription|moderation)(?:$|[-_/.\s\d])/i;
-
-function isLikelyTextModel(model: string) {
-  const normalized = model.trim();
-  return normalized.length > 0 && !NON_TEXT_MODEL_PATTERN.test(normalized);
-}
-
-function isOpenAiImageCapability(capability: AiCapability) {
-  return capability === 'IMAGE'
-    || capability === 'IMAGE_GPT'
-    || capability === 'IMAGE_GPT_1K'
-    || capability === 'IMAGE_GROK';
-}
-
-function isNativeBigmodelImageCapability(capability: AiCapability) {
-  return capability === 'IMAGE_NANO_BANANA'
-    || capability === 'IMAGE_NANO_BANANA_2'
-    || capability === 'IMAGE_NANO_BANANA_PRO_FAST'
-    || capability === 'IMAGE_NANO_BANANA_2_FAST'
-    || capability === 'IMAGE_NANO_BANANA_PRO_1K'
-    || capability === 'IMAGE_NANO_BANANA_DUAL_2K';
-}
-
-function providerModelProbeCandidates(
-  provider: Pick<AiProviderChannel, 'kind' | 'capabilities'>,
-  apiKey: string,
-) {
-  if (provider.kind === 'MINIMAX') return [];
-  if (provider.kind === 'VOLCENGINE_ARK') return [{ name: '火山方舟 Models API', path: '/models' }];
-  if (provider.kind !== 'BIGMODEL') return [
-    { name: 'OpenAI /v1/models', path: '/v1/models' },
-  ];
-  const candidates: Array<{ name: string; path: string; headers?: Record<string, string> }> = [];
-  const needsOpenAi = provider.capabilities.includes('LLM')
-    || provider.capabilities.includes('VISION')
-    || provider.capabilities.some(capability => capability !== 'IMAGE' && isOpenAiImageCapability(capability));
-  const needsNativeImage = provider.capabilities.includes('IMAGE')
-    || provider.capabilities.some(isNativeBigmodelImageCapability);
-  if (needsOpenAi || !needsNativeImage) {
-    candidates.push({ name: 'Bigmodel OpenAI /v1/models', path: '/v1/models' });
-  }
-  if (needsNativeImage) {
-    candidates.push({
-      name: 'Bigmodel image /v1beta/models',
-      path: '/v1beta/models',
-      headers: { 'x-goog-api-key': apiKey },
-    });
-  }
-  return candidates;
 }
 
 function completionMessageContent(value: unknown) {
@@ -770,29 +720,22 @@ export async function testProvider(prisma: PrismaClient, providerId: string) {
     configurationError(error);
   }
 
+  const { catalogs, errors } = await readModelCatalogs(provider, async path => {
+    const value = await providerGet(providerEndpoint(provider.baseUrl, path), secrets,
+      path === '/v1beta/models' ? { headers: { 'x-goog-api-key': secrets.apiKey } } : undefined);
+    if (provider.kind === 'VOLCENGINE_ARK' && !Array.isArray(valueAt(value, ['/data']))) {
+      throw new Error('火山方舟返回的模型列表格式不正确');
+    }
+    const entries = modelCatalogEntries(value);
+    if (provider.kind === 'BIGMODEL' && !entries) throw new Error(`Bigmodel ${path} returned an invalid model list`);
+    return modelIds(entries ?? []);
+  });
   let status = 'FAILED';
   let message = 'Provider connection failed';
-  let models: string[] = [];
-  const modelErrors: string[] = [];
-  let modelCatalogReachable = false;
-  let nativeImageCatalogReachable = false;
-  for (const candidate of providerModelProbeCandidates(provider, secrets.apiKey)) {
-    try {
-      const value = await providerGet(
-        providerEndpoint(provider.baseUrl, candidate.path),
-        secrets,
-        candidate.headers ? { headers: candidate.headers } : undefined,
-      );
-      if (provider.kind === 'VOLCENGINE_ARK' && !Array.isArray(valueAt(value, ['/data']))) {
-        throw new Error('火山方舟返回的模型列表格式不正确');
-      }
-      modelCatalogReachable = true;
-      if (candidate.path === '/v1beta/models') nativeImageCatalogReachable = true;
-      models = Array.from(new Set([...models, ...modelIds(value)]));
-    } catch (error) {
-      modelErrors.push(`${candidate.name}: ${error instanceof Error ? error.message : 'request failed'}`);
-    }
-  }
+  let modelCatalogReachable = catalogs.length > 0;
+  const models = [...new Set(catalogs.flatMap(c => c.value))];
+  const nativeImageCatalogReachable = catalogs.some(c => c.path === '/v1beta/models');
+  const modelErrors = errors.map(({ path, cause }) => `${path}: ${cause instanceof Error ? cause.message : 'request failed'}`);
   if (provider.kind === 'MINIMAX') {
     const metaso = isMetasoMiniMax(provider.baseUrl);
     const path = metaso
@@ -825,7 +768,7 @@ export async function testProvider(prisma: PrismaClient, providerId: string) {
   const discoveredTextModel = models.find(isLikelyTextModel) ?? '';
   const needsVisionProbe = provider.capabilities.includes('VISION');
   const needsTextProbe = provider.kind !== 'VOLCENGINE_ARK' && (needsVisionProbe
-    || ((provider.capabilities.includes('LLM'))
+    || ((provider.capabilities.includes('LLM') || bigmodelChatDefault(provider))
       && Boolean(isLikelyTextModel(configuredTextModel) ? configuredTextModel : discoveredTextModel)));
   const needsNativeImageProbe = provider.kind === 'BIGMODEL'
     && provider.capabilities.some(isNativeBigmodelImageCapability);

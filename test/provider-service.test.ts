@@ -246,6 +246,19 @@ describe('provider connection probes', () => {
     expect(String(fetchMock.mock.calls[2]?.[0])).toBe('https://example.com/v1/chat/completions');
   });
 
+  it('tests an existing Bigmodel chat key with the old IMAGE default without contacting Gemini', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ data: [{ id: 'gpt-6.1-sol' }] }))
+      .mockResolvedValueOnce(Response.json({ choices: [{ message: { content: 'OK' } }] }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await testProvider(prismaFor(provider('BIGMODEL', ['IMAGE'], 'gpt-6.1-sol')), 'provider-test-1');
+    expect(result.message).toContain('LLM probe passed (gpt-6.1-sol)');
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://example.com/v1/models', 'https://example.com/v1/chat/completions',
+    ]);
+    expect(new Headers(fetchMock.mock.calls[0]?.[1].headers).has('x-goog-api-key')).toBe(false);
+  });
+
   it('does not hide a broken Bigmodel image protocol behind a successful LLM catalog', async () => {
     const fetchMock = vi.fn()
       .mockResolvedValueOnce(new Response(JSON.stringify({ data: [{ id: 'gpt-5.4' }] }), {

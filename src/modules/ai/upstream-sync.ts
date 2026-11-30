@@ -1,5 +1,8 @@
 import type { AiProviderChannel, Prisma, PrismaClient } from '@prisma/client';
 import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
+import {
+  bigmodelChatDefault, isKnownChatModel, isNativeBigmodelImageCapability, modelCatalogEntries, readModelCatalogs, type CatalogPath,
+} from '../providers/model-catalog.js';
 import { metasoMiniMaxDispatcher } from '../providers/metaso-transport.js';
 import { assertPublicProviderUrl, isMetasoMiniMax, minimaxH3EndpointPath, providerEndpoint } from '../providers/url.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
@@ -103,6 +106,7 @@ export function providerSpecificModality(
   upstreamModelId: string,
 ): AiModality | null {
   if (provider.kind === 'VOLCENGINE_ARK' && /^doubao-seedream-/i.test(upstreamModelId)) return 'image';
+  if (provider.kind === 'BIGMODEL' && isKnownChatModel(upstreamModelId)) return 'chat';
   if (provider.kind.toUpperCase() !== 'USELG') return null;
   const id = upstreamModelId.trim().toLowerCase();
   if (/^sd[-_.]?2[._-][05](?:[-_.]|$)/.test(id) || /^sd-2-fast(?:[-_.]|$)/.test(id)) return 'video';
@@ -158,7 +162,7 @@ function refreshedRouteMetadata(current: unknown, discovered: Prisma.InputJsonVa
   } as Prisma.InputJsonValue;
 }
 
-function normalizeModel(provider: AiProviderChannel, item: unknown): NormalizedUpstreamModel | null {
+function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: string): NormalizedUpstreamModel | null {
   const upstreamModelId = modelId(item);
   if (!upstreamModelId) return null;
   const record = objectValue(item) ?? {};
@@ -179,7 +183,7 @@ function normalizeModel(provider: AiProviderChannel, item: unknown): NormalizedU
     cost: jsonValue(record.cost ?? record.pricing ?? record.price),
     metadata: jsonValue({
       raw: record,
-      adapter: provider.kind === 'BIGMODEL' ? 'gemini' : provider.kind === 'VOLCENGINE_ARK' ? 'volcengine-ark' : 'openai',
+      adapter,
       inferredModality: modality,
     }) ?? {},
   };
@@ -193,7 +197,9 @@ async function fetchProviderJson(provider: AiProviderChannel, path: string, disp
     authorization: `Bearer ${secrets.apiKey}`,
     'user-agent': 'Inspiration-Wallet-Server/1',
   });
-  if (provider.kind !== 'VOLCENGINE_ARK' && !dispatcher) headers.set('x-goog-api-key', secrets.apiKey);
+  if (provider.kind !== 'VOLCENGINE_ARK' && !dispatcher && (provider.kind !== 'BIGMODEL' || path === '/v1beta/models')) {
+    headers.set('x-goog-api-key', secrets.apiKey);
+  }
   for (const [name, value] of Object.entries(secrets.headers)) headers.set(name, value);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20_000);
@@ -205,7 +211,7 @@ async function fetchProviderJson(provider: AiProviderChannel, path: string, disp
       ...(dispatcher ? { dispatcher } : {}),
     });
     if (!response.ok) {
-      throw Object.assign(new Error(`Upstream model sync failed with HTTP ${response.status}`), { status: response.status });
+      throw Object.assign(new Error(`Upstream model sync failed with HTTP ${response.status} (${path})`), { status: response.status });
     }
     return await response.json() as unknown;
   } finally {
@@ -214,7 +220,7 @@ async function fetchProviderJson(provider: AiProviderChannel, path: string, disp
 }
 
 class JsonModelAdapter implements UpstreamModelAdapter {
-  constructor(private readonly path: string) {}
+  constructor(private readonly path: CatalogPath) {}
 
   async listModels(provider: AiProviderChannel) {
     const value = await fetchProviderJson(provider, this.path);
@@ -222,14 +228,21 @@ class JsonModelAdapter implements UpstreamModelAdapter {
     if (provider.kind === 'VOLCENGINE_ARK' && !Array.isArray(root?.data)) {
       throw new Error('火山方舟返回的模型列表格式不正确');
     }
-    const candidates: unknown[] = Array.isArray(root?.data)
-      ? root.data
-      : Array.isArray(root?.models) ? root.models
-        : Array.isArray(value) ? value : [];
+    const candidates = modelCatalogEntries(value);
+    if (provider.kind === 'BIGMODEL' && !candidates) throw new Error(`Bigmodel ${this.path} returned an invalid model list`);
     const configured = provider.kind === 'VOLCENGINE_ARK' ? provider.defaultModel?.trim() : '';
-    const entries = configured ? [...candidates, { id: configured, domain: 'ImageGeneration' }] : candidates;
+    const entries = candidates ?? [];
+    if (configured) entries.push({ id: configured, domain: 'ImageGeneration' });
+    const protocol = this.path === '/v1beta/models' ? 'gemini' : this.path === '/models' ? 'volcengine-ark' : 'openai';
+    let hints = provider.capabilities;
+    if (provider.kind === 'BIGMODEL') {
+      if (protocol === 'gemini') hints = ['IMAGE'];
+      else if (bigmodelChatDefault(provider)) hints = ['LLM'];
+      else hints = hints.filter(c => !isNativeBigmodelImageCapability(c) && (c !== 'IMAGE' || /^gpt[-_.]image/i.test(provider.defaultModel ?? '')));
+    }
+    const catalogProvider = { ...provider, capabilities: hints };
     return entries
-      .map(item => normalizeModel(provider, item))
+      .map(item => normalizeModel(catalogProvider, item, protocol))
       .filter((item): item is NormalizedUpstreamModel => item !== null)
       .filter((item, index, all) => all.findIndex(other => other.upstreamModelId === item.upstreamModelId) === index)
       .slice(0, 1000);
@@ -239,6 +252,22 @@ class JsonModelAdapter implements UpstreamModelAdapter {
 const openAiAdapter = new JsonModelAdapter('/v1/models');
 const geminiAdapter = new JsonModelAdapter('/v1beta/models');
 const arkAdapter = new JsonModelAdapter('/models');
+
+const bigmodelAdapter: UpstreamModelAdapter = {
+  async listModels(provider) {
+    const { catalogs, errors } = await readModelCatalogs(provider, path => (
+      path === '/v1beta/models' ? geminiAdapter : openAiAdapter
+    ).listModels(provider));
+    if (errors.length) throw errors[errors.length - 1]!.cause;
+    const models = new Map<string, NormalizedUpstreamModel>();
+    for (const { value } of catalogs) {
+      for (const model of value) {
+        if (!models.has(model.upstreamModelId)) models.set(model.upstreamModelId, model);
+      }
+    }
+    return [...models.values()];
+  },
+};
 
 const metasoMiniMaxAdapter: UpstreamModelAdapter = {
   async listModels(provider) {
@@ -256,7 +285,7 @@ const metasoMiniMaxAdapter: UpstreamModelAdapter = {
 
     // The account probe validates connectivity and credentials. The channel
     // uses a fixed model ID and the probe supplies no model health or prices.
-    const model = normalizeModel(provider, { id: 'MiniMax-H3', type: 'video' })!;
+    const model = normalizeModel(provider, { id: 'MiniMax-H3', type: 'video' }, 'minimax-h3')!;
     return [{ ...model, configuredAdapterKey: 'MINIMAX_NATIVE_VIDEO',
       metadata: { adapter: 'minimax-h3', catalogSource: 'configured', inferredModality: 'video' } }];
   },
@@ -265,7 +294,7 @@ const metasoMiniMaxAdapter: UpstreamModelAdapter = {
 export function upstreamAdapterFor(provider: AiProviderChannel): UpstreamModelAdapter {
   if (provider.kind === 'VOLCENGINE_ARK') return arkAdapter;
   if (provider.kind === 'MINIMAX' && isMetasoMiniMax(provider.baseUrl)) return metasoMiniMaxAdapter;
-  return provider.kind === 'BIGMODEL' ? geminiAdapter : openAiAdapter;
+  return provider.kind === 'BIGMODEL' ? bigmodelAdapter : openAiAdapter;
 }
 
 async function updateMappedRouteCost(
