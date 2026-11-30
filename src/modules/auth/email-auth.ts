@@ -2,7 +2,7 @@ import { createHmac, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance } from 'fastify';
 import { Prisma } from '@prisma/client';
 import { env } from '../../config/env.js';
-import { hashCloudLicenseId, hashLicenseMachineId, verifySignedLicenseForMigration } from './license-verifier.js';
+import { hashCloudLicenseId, hashLicenseMachineId, LicenseVerificationError, verifySignedLicenseForMigration } from './license-verifier.js';
 import { canSignServerLicenses, signServerLicense } from './license-signer.js';
 import { sendVerificationEmail } from './mailer.js';
 import { AuthFlowError, createAccountSession, exchangeLicense } from './service.js';
@@ -111,6 +111,15 @@ type VerifyEmailInput = {
   inviteCode?: string | undefined;
 };
 
+function optionalMigrationLicense(license: string, machineId: string | undefined) {
+  try {
+    return verifySignedLicenseForMigration(license, machineId);
+  } catch (error) {
+    if (error instanceof LicenseVerificationError) return null;
+    throw error;
+  }
+}
+
 export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailInput) {
   if (!canSignServerLicenses()) {
     throw new AuthFlowError(
@@ -163,37 +172,18 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
         throw new AuthFlowError('email_code_reused', 'Verification code was already used', 400);
       }
 
-      const legacy = input.legacyLicense
-        ? verifySignedLicenseForMigration(input.legacyLicense, machineId)
+      const emailUser = await transaction.user.findUnique({ where: { email } });
+      // A signed legacy credential can migrate an unclaimed account. A device ID
+      // is shared by everyone using that computer and cannot identify a wallet.
+      const presented = !emailUser && input.legacyLicense
+        ? optionalMigrationLicense(input.legacyLicense, machineId)
         : null;
-      const [emailUser, legacyLicense, priorMachineLicense] = await Promise.all([
-        transaction.user.findUnique({ where: { email } }),
-        legacy
-          ? transaction.license.findUnique({ where: { codeHash: legacy.codeHash }, include: { user: true } })
-          : null,
-        machineIdHash ? transaction.license.findFirst({
-          where: { machineIdHash },
-          orderBy: { updatedAt: 'desc' },
-          include: { user: true },
-        }) : null,
-      ]);
-
-      const candidateUsers = [emailUser, legacyLicense?.user, priorMachineLicense?.user]
-        .filter((user): user is NonNullable<typeof user> => Boolean(user));
-      const isNewAccount = !emailUser && !legacyLicense && !priorMachineLicense;
-      const distinctUserIds = new Set(candidateUsers.map((user) => user.id));
-      if (distinctUserIds.size > 1) {
-        throw new AuthFlowError(
-          'account_binding_conflict',
-          'The email, legacy license, or device is already bound to another account',
-          409,
-        );
-      }
-
-      let user = candidateUsers[0] ?? null;
-      if (user?.email && user.email !== email) {
-        throw new AuthFlowError('device_already_bound', 'This device is bound to another email', 409);
-      }
+      const legacyLicense = presented ? await transaction.license.findUnique({
+        where: { codeHash: presented.codeHash }, include: { user: true },
+      }) : null;
+      const legacy = legacyLicense?.user.email || legacyLicense?.status === 'REVOKED' ? null : presented;
+      let user = emailUser ?? (legacy ? legacyLicense?.user : null) ?? null;
+      const isNewAccount = !user;
 
       if (user && user.status !== 'ACTIVE') {
         throw new AuthFlowError('account_disabled', 'The account is disabled', 403);
@@ -214,7 +204,7 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
         now,
         user?.entitlementExpiresAt,
         legacy?.expiresAt,
-        priorMachineLicense?.expiresAt,
+        legacy ? legacyLicense?.expiresAt : null,
       );
 
       if (user) {
@@ -226,7 +216,7 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
             emailVerifiedAt: now,
             entitlementEdition: 'ENTERPRISE',
             entitlementFeatures: ['*'],
-          entitlementExpiresAt,
+            entitlementExpiresAt,
           },
         });
       } else {
@@ -269,14 +259,10 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
         });
       }
 
-      const deviceLicenseId = machineIdHash ? `emaildev_${machineIdHash}` : `emailacct_${user.id}`;
+      // Keep the machine-specific signed receipt expected by existing desktop
+      // clients while giving every verified account its own receipt on this PC.
+      const deviceLicenseId = machineIdHash ? `emaildev_${user.id}_${machineIdHash}` : `emailacct_${user.id}`;
       const deviceLicenseExpiresAt = entitlementExpiresAt ?? compatibilityLicenseExpiration();
-      const existingDeviceLicense = await transaction.license.findUnique({
-        where: { id: deviceLicenseId },
-      });
-      if (existingDeviceLicense && existingDeviceLicense.userId !== user.id) {
-        throw new AuthFlowError('device_already_bound', 'This device is bound to another email', 409);
-      }
       const deviceLicense = await transaction.license.upsert({
         where: { id: deviceLicenseId },
         create: {

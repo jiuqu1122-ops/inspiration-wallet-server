@@ -88,25 +88,13 @@ async function resolveLicenseIdentityInTransaction(
     return { userId: existing.userId, licenseId: license.id };
   }
 
-  const priorMachineLicense = verified.machineIdHash ? await transaction.license.findFirst({
-    where: { machineIdHash: verified.machineIdHash },
-    orderBy: { createdAt: 'desc' },
-    include: { user: { select: { status: true } } },
-  }) : null;
-
-  let userId: string;
-  if (priorMachineLicense) {
-    if (priorMachineLicense.user.status !== 'ACTIVE') {
-      throw new AuthFlowError('account_disabled', 'The account is disabled', 403);
-    }
-    userId = priorMachineLicense.userId;
-  } else {
-    const user = await transaction.user.create({
-      data: { wallet: { create: {} } },
-      select: { id: true },
-    });
-    userId = user.id;
-  }
+  // A previously unknown signed license has no verified owner. Never attach
+  // it to whichever account happened to log in most recently on this machine.
+  const user = await transaction.user.create({
+    data: { wallet: { create: {} } },
+    select: { id: true },
+  });
+  const userId = user.id;
 
   const license = await transaction.license.create({
     data: {

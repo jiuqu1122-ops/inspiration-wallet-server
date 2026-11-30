@@ -57,7 +57,7 @@ const verify = (payload: Record<string, string>) =>
   app.inject({ method: 'POST', url: '/v1/auth/email/verify', payload });
 
 describe('email verification transaction', () => {
-  it('rolls back the code on a device binding conflict and permits a corrected login', async () => {
+  it('logs into the verified account from both a shared computer and a second computer', async () => {
     const email = 'device-conflict@example.test';
     const account = await prisma.user.create({ data: { email, displayName: 'Email account' } });
     const other = await prisma.user.create({ data: { email: 'other-device@example.test' } });
@@ -70,18 +70,33 @@ describe('email verification transaction', () => {
     } });
     const payload = await issueCode(email);
 
-    const conflict = await verify({ ...payload, machineId });
-    expect(conflict.statusCode).toBe(409);
-    expect(conflict.json()).toMatchObject({ error: 'account_binding_conflict' });
-    expect(await readChallenge(payload.challengeId)).toMatchObject({ consumedAt: null, attempts: 0 });
-    expect(await prisma.authSession.count({ where: { userId: account.id } })).toBe(0);
-
-    const corrected = await verify({ ...payload, machineId: 'b'.repeat(64) });
+    const shared = await verify({ ...payload, machineId, legacyLicense: 'stale-installation-data' });
+    expect(shared.statusCode).toBe(200);
+    expect(shared.json()).toMatchObject({ account: { user: { id: account.id } } });
+    const otherLogin = await verify({ ...(await issueCode('other-device@example.test')), machineId, displayName: 'Other user' });
+    expect(otherLogin.statusCode).toBe(200);
+    expect(otherLogin.json()).toMatchObject({ account: { user: { id: other.id } } });
+    const corrected = await verify({ ...(await issueCode(email)), machineId: 'b'.repeat(64) });
     expect(corrected.statusCode).toBe(200);
     expect(corrected.json()).toMatchObject({ account: { user: { id: account.id } } });
     expect((await readChallenge(payload.challengeId)).consumedAt).toBeInstanceOf(Date);
     expect(await prisma.license.findUniqueOrThrow({ where: { codeHash: 'conflicting-license' } }))
       .toMatchObject({ userId: other.id });
+  });
+
+  it('registers a separate wallet on a previously used computer with a stale local license', async () => {
+    const existing = await prisma.user.create({ data: { email: 'prior-owner@example.test' } });
+    const machineId = 'c'.repeat(64);
+    const hash = hashLicenseMachineId(machineId);
+    await prisma.license.create({ data: {
+      id: 'emaildev_' + hash, codeHash: 'prior-email-device', machineIdHash: hash, userId: existing.id,
+    } });
+    const payload = await issueCode('new-owner@example.test');
+    const result = await verify({ ...payload, machineId, displayName: 'New owner', legacyLicense: 'old-invalid-file' });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().registration.isNewAccount).toBe(true);
+    expect(result.json().account.user.id).not.toBe(existing.id);
+    expect((await prisma.license.findUniqueOrThrow({ where: { id: 'emaildev_' + hash } })).userId).toBe(existing.id);
   });
 
   it('reuses the original code after supplying the missing registration name', async () => {
