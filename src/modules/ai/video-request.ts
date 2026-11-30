@@ -16,6 +16,7 @@ export type RawManagedVideoRequest = {
   inputVideos: string[];
   inputAudios: string[];
   inputMode?: 'REF' | 'FLF' | undefined;
+  generateAudio?: boolean | undefined;
   count: number;
 };
 
@@ -100,6 +101,7 @@ export function normalizeManagedVideoRequest(
     inputVideos: raw.inputVideos,
     inputAudios: raw.inputAudios,
     inputMode: raw.inputMode ?? 'REF',
+    ...(raw.generateAudio !== undefined ? { generateAudio: raw.generateAudio } : {}),
     count: raw.count,
     ...(resolution ? { resolution } : {}),
     ...(duration !== undefined ? { duration } : {}),

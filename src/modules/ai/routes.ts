@@ -125,12 +125,13 @@ const videoSchema = z.object({
   model: z.string().trim().min(1).max(200),
   prompt: z.string().trim().min(1).max(50_000),
   inputImages: z.array(z.string().min(1).max(12_000_000)).max(32).default([]),
-  inputVideos: z.array(z.string().min(1).max(12_000_000)).max(8).default([]),
-  inputAudios: z.array(z.string().min(1).max(12_000_000)).max(8).default([]),
+  inputVideos: z.array(z.string().min(1).max(12_000_000)).max(10).default([]),
+  inputAudios: z.array(z.string().min(1).max(12_000_000)).max(10).default([]),
   aspectRatio: z.string().trim().min(3).max(20).nullish().transform((value) => value ?? undefined),
   resolution: optionalString(20),
   duration: z.number().int().positive().max(600).nullish().transform((value) => value ?? undefined),
   inputMode: z.enum(['REF', 'FLF']).nullish().transform((value) => value ?? undefined),
+  generateAudio: z.boolean().nullish().transform((value) => value ?? undefined),
   count: z.number().int().min(1).max(16).default(1),
 }).strict();
 

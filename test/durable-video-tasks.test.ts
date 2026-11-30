@@ -361,6 +361,95 @@ describe('durable wallet video workflow', () => {
     expect(uploads).not.toHaveBeenCalled();
   });
 
+  it.each([401, 403, 404, 'invalid-video'])(
+    'refreshes a Mikoto result URL after download failure %s, without resubmitting or charging twice', async (failure) => {
+      const owner = `mikoto-result-owner-${failure}`;
+      await makeUser(owner);
+      await prisma.wallet.update({ where: { userId: owner }, data: { availableCredits: 99_993, reservedCredits: 7 } });
+      const channel = await prisma.aiProviderChannel.create({ data: {
+        name: `mikoto-video-${failure}`, kind: 'MIKOTO', baseUrl: 'https://8.8.8.8',
+        capabilities: ['VIDEO'], apiKeyLast4: 'test',
+        encryptedSecrets: encryptProviderSecrets({ apiKey: 'mikoto-video-key', headers: { 'X-Group-ID': 'video-group' } }),
+      } });
+      const route = await prisma.aiModelRoute.create({ data: {
+        provider: 'MIKOTO', channelId: channel.id, upstreamModelId: 'seedance-2.0-933',
+        enabled: true, adapterKey: 'MIKOTO_VIDEO',
+      } });
+      const input = {
+        ...payload(`mikoto-result-recovery-${failure}`), userId: owner, model: 'seedance-2.0-933',
+        provider: 'mikoto' as const, generateAudio: false, resolution: '720p',
+        inputImages: [], inputVideos: [], inputAudios: [], inputMode: 'REF' as const,
+      };
+      const row = await prisma.aiRequest.create({ data: {
+        userId: owner, clientRequestId: input.clientRequestId, capability: 'VIDEO', logicalModel: input.model,
+        status: 'RESERVED', estimatedCredits: 7, videoDispatch: sealVideoDispatch(input, {
+          input, normalizedInput: input, providerChannelId: channel.id, genericRouteIds: [route.id],
+        }),
+        videoTasks: { create: { outputIndex: 0, routeId: route.id, status: 'QUEUED', nextPollAt: new Date(0) } },
+      } });
+      const upstreamId = `vid_mikoto_${failure}`;
+      let posts = 0;
+      let polls = 0;
+      let downloads = 0;
+      vi.stubGlobal('fetch', vi.fn(async (resource: URL | string, init?: RequestInit) => {
+        const url = new URL(String(resource));
+        const headers = new Headers(init?.headers);
+        if (url.hostname === '8.8.8.8') {
+          expect(headers.get('authorization')).toBe('Bearer mikoto-video-key');
+          expect(headers.get('x-group-id')).toBe('video-group');
+          if (init?.method === 'POST') {
+            posts += 1;
+            expect(url.pathname).toBe('/v1/videos/generations');
+            expect(JSON.parse(String(init.body))).toMatchObject({ model: 'seedance-2.0-933', duration: 5, generate_audio: false });
+            return Response.json({ task_id: upstreamId, id: 'unused-upstream-id', data: { status: 'queued' } });
+          }
+          expect(url.pathname).toBe(`/v1/videos/${upstreamId}`);
+          polls += 1;
+          if (polls === 1) return Response.json({ status: 'completed', data: { status: 'in_progress' } });
+          return Response.json({ code: 200, status: 'failed', data: { status: 'completed', result: {
+            video_url: `${signed}&receipt=${upstreamId}&attempt=${polls}`,
+          } } });
+        }
+        downloads += 1;
+        expect(url.toString()).toBe(`${signed}&receipt=${upstreamId}&attempt=${polls}`);
+        expect(headers.has('authorization')).toBe(false);
+        expect(headers.has('x-group-id')).toBe(false);
+        if (downloads === 1) {
+          return failure === 'invalid-video'
+            ? new Response('{"error":"expired"}', { headers: { 'content-type': 'video/mp4' } })
+            : new Response('expired signed link', { status: Number(failure) });
+        }
+        return new Response(mp4, { headers: { 'content-type': 'video/mp4' } });
+      }));
+      await next();
+      expect(await prisma.aiVideoTask.findFirst({ where: { requestId: row.id } }))
+        .toMatchObject({ upstreamTaskId: upstreamId, status: 'PROCESSING' });
+      await forceDue(row.id); await next();
+      expect(downloads).toBe(0);
+      const recoveryStarted = Date.now();
+      await forceDue(row.id); await next();
+      const recovering = await prisma.aiVideoTask.findFirstOrThrow({ where: { requestId: row.id } });
+      expect(recovering).toMatchObject({ upstreamTaskId: upstreamId, status: 'PERSISTENCE_PENDING' });
+      expect(recovering.nextPollAt!.getTime() - recoveryStarted).toBeGreaterThanOrEqual(5_000);
+      expect(await prisma.walletLedger.count({ where: { requestId: row.id } })).toBe(0);
+      await forceDue(row.id); await next();
+      await settleVideoRequestIfTerminal(prisma, row.id);
+      const completed = (await lookup(owner, input.clientRequestId)).json();
+      expect(completed.status).toBe('succeeded');
+      expect(posts).toBe(1);
+      expect(polls).toBe(3);
+      expect(downloads).toBe(2);
+      expect(uploads).toHaveBeenCalledOnce();
+      expect(await prisma.walletLedger.count({ where: { requestId: row.id, type: 'CHARGE' } })).toBe(1);
+      const wallet = await prisma.wallet.findUniqueOrThrow({ where: { userId: owner } });
+      expect(wallet.reservedCredits.toNumber()).toBe(0);
+      expect(wallet.availableCredits.toNumber()).toBe(99_993);
+      expect(wallet.lifetimeConsumed.toNumber()).toBe(7);
+      const emitted = JSON.stringify(completed) + JSON.stringify(logs.mock.calls);
+      expect(emitted).not.toMatch(/mikoto-video-key|secret-token|secret-sign|unused-upstream-id/);
+    },
+  );
+
   it('refunds a previously charged legacy receipt exactly once on confirmed failure', async () => {
     const owner = 'video-owner-legacy';
     await makeUser(owner);

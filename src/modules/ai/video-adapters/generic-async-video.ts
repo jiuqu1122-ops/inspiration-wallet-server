@@ -20,6 +20,9 @@ export type GenericAsyncVideoConfig = {
   referenceVideosParameter?: string;
   referenceAudiosParameter?: string;
   referenceSerialization?: 'array';
+  generateAudioParameter?: string;
+  defaultGenerateAudio?: boolean;
+  contentUrlPath?: string;
   taskIdPath: string;
   statusPath: string;
   videoAvailablePath: string;
@@ -61,6 +64,8 @@ export function normalizeGenericAsyncVideoConfig(value: unknown): GenericAsyncVi
   const referenceImagesParameter = optionalParameter('referenceImagesParameter');
   const referenceVideosParameter = optionalParameter('referenceVideosParameter');
   const referenceAudiosParameter = optionalParameter('referenceAudiosParameter');
+  const generateAudioParameter = optionalParameter('generateAudioParameter');
+  const contentUrlPath = optionalParameter('contentUrlPath');
   const submissionLookupEndpointTemplate = optionalParameter('submissionLookupEndpointTemplate');
   return {
     submitEndpoint: textValue(source.submitEndpoint, '/v1/videos'),
@@ -75,6 +80,9 @@ export function normalizeGenericAsyncVideoConfig(value: unknown): GenericAsyncVi
     ...(referenceVideosParameter ? { referenceVideosParameter } : {}),
     ...(referenceAudiosParameter ? { referenceAudiosParameter } : {}),
     ...(source.referenceSerialization === 'array' ? { referenceSerialization: 'array' as const } : {}),
+    ...(generateAudioParameter ? { generateAudioParameter } : {}),
+    ...(typeof source.defaultGenerateAudio === 'boolean' ? { defaultGenerateAudio: source.defaultGenerateAudio } : {}),
+    ...(contentUrlPath ? { contentUrlPath } : {}),
     taskIdPath: textValue(source.taskIdPath, 'id'),
     statusPath: textValue(source.statusPath, 'status'),
     videoAvailablePath: textValue(source.videoAvailablePath, 'video_available'),
@@ -96,7 +104,7 @@ export function validateGenericAsyncVideoConfig(value: unknown) {
   }
   const config = normalizeGenericAsyncVideoConfig(value);
   if (!config.statusEndpointTemplate.includes('{taskId}')
-    || !config.contentEndpointTemplate.includes('{taskId}')) {
+    || (!config.contentUrlPath && !config.contentEndpointTemplate.includes('{taskId}'))) {
     throw new Error('Video status and content endpoint templates must contain {taskId}');
   }
   if (config.submissionLookupEndpointTemplate
@@ -219,6 +227,7 @@ export const genericAsyncVideoAdapter: VideoAdapter = {
   executionMode: 'async-task',
   canHandleRequest(context, request) {
     const config = normalizeGenericAsyncVideoConfig(context.route.adapterConfig);
+    if (request.generateAudio !== undefined && !config.generateAudioParameter) return false;
     if (request.inputImages.length > 0
       && (!config.referenceImagesParameter || config.referenceSerialization !== 'array')) return false;
     if (request.inputVideos.length > 0
@@ -242,6 +251,8 @@ export const genericAsyncVideoAdapter: VideoAdapter = {
     if (request.inputImages.length > 0 && config.referenceImagesParameter) body[config.referenceImagesParameter] = request.inputImages;
     if (request.inputVideos.length > 0 && config.referenceVideosParameter) body[config.referenceVideosParameter] = request.inputVideos;
     if (request.inputAudios.length > 0 && config.referenceAudiosParameter) body[config.referenceAudiosParameter] = request.inputAudios;
+    const generateAudio = request.generateAudio ?? config.defaultGenerateAudio;
+    if (generateAudio !== undefined && config.generateAudioParameter) body[config.generateAudioParameter] = generateAudio;
     const payload = await jsonRequest(context, config.submitEndpoint, {
       method: 'POST',
       headers: requestHeaders(context, { [config.idempotencyHeader]: idempotencyKey }),
@@ -310,12 +321,24 @@ export const genericAsyncVideoAdapter: VideoAdapter = {
     if (config.completedStatuses.includes(status)) {
       if (config.requiresVideoAvailable && videoAvailable !== true) return { state: 'processing', ...common };
       if (assetState === 'saving' || assetState === 'failed') return { state: 'processing', ...common };
+      if (config.contentUrlPath && !scalarText(pathValue(payload, config.contentUrlPath))) return { state: 'processing', ...common };
       return { state: 'completed', ...common };
     }
     return { state: 'processing', ...common };
   },
-  async fetchContent(context, upstreamTaskId) {
+  async fetchContent(context, upstreamTaskId, status) {
     const config = normalizeGenericAsyncVideoConfig(context.route.adapterConfig);
+    if (config.contentUrlPath) {
+      const source = scalarText(pathValue(status.upstreamPayload, config.contentUrlPath));
+      if (!source) throw new Error(`Video provider response is missing ${config.contentUrlPath}`);
+      const url = new URL(source);
+      if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+        throw new Error('Video provider returned an invalid content URL');
+      }
+      // Result URLs are public or signed by the hosting service. Never forward
+      // the channel API key or group headers, even to a same-origin result URL.
+      return { source };
+    }
     const contentUrl = endpoint(context, config.contentEndpointTemplate, upstreamTaskId);
     return {
       source: contentUrl,

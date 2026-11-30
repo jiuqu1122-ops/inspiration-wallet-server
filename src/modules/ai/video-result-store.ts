@@ -120,9 +120,7 @@ async function writeVideoResponseToFile(response: Response, path: string) {
     && total !== declaredLength) {
     throw new Error(`generated video content-length mismatch: expected ${declaredLength}, received ${total}`);
   }
-  const detected = videoTypeFromPrefix(Buffer.concat(prefixChunks));
-  const declared = videoTypeFromMime(response.headers.get('content-type') || '');
-  const type = detected || declared;
+  const type = videoTypeFromPrefix(Buffer.concat(prefixChunks));
   if (!type) throw new Error('generated video response did not contain valid video bytes');
   return { ...type, size: total };
 }

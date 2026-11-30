@@ -148,6 +148,25 @@ describe('wallet AI request compatibility', () => {
     });
   });
 
+  it('accepts Seedance 2.5 media limits and preserves a false audio-generation setting', () => {
+    const normalized = normalizeVideoRequestBody({
+      clientRequestId: 'canvas-mikoto-25-references',
+      model: 'seedance-2.5',
+      prompt: 'use all references',
+      inputImages: Array.from({ length: 30 }, (_, index) => `https://example.com/image-${index}.png`),
+      inputVideos: Array.from({ length: 10 }, (_, index) => `https://example.com/video-${index}.mp4`),
+      inputAudios: Array.from({ length: 10 }, (_, index) => `https://example.com/audio-${index}.mp3`),
+      generateAudio: false,
+    });
+    expect(normalized.inputImages).toHaveLength(30);
+    expect(normalized.inputVideos).toHaveLength(10);
+    expect(normalized.inputAudios).toHaveLength(10);
+    expect(normalized.generateAudio).toBe(false);
+    expect(() => normalizeVideoRequestBody({ ...normalized, generateAudio: 'false' })).toThrow();
+    expect(() => normalizeVideoRequestBody({ ...normalized, inputVideos: [...normalized.inputVideos, 'https://example.com/11.mp4'] })).toThrow();
+    expect(() => normalizeVideoRequestBody({ ...normalized, inputAudios: [...normalized.inputAudios, 'https://example.com/11.mp3'] })).toThrow();
+  });
+
   it('accepts Seedance omni reference categories', () => {
     const normalized = normalizeVideoRequestBody({
       clientRequestId: 'canvas-video-request-omni',

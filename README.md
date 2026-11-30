@@ -1,5 +1,8 @@
 # inspiration-wallet-server
 
+Mikoto 视频分组的新协议配置见 [Mikoto 视频渠道](./docs/mikoto-video-channel.md)，包括
+`MIKOTO_VIDEO` 适配器、参考素材数组、声音开关和结果直链下载恢复。
+
 灵感抽屉的统一账户与 AI 额度后端。当前版本已经实现与桌面端现有 Ed25519 License 格式兼容的登录、可轮换 JWT 会话、账户/钱包查询、额度流水查询、邮箱验证码注册，以及供私有 Tauri 运营工作台使用的注册用户管理、兑换码、幂等额度发放和 NewAPI/XAIS 加密渠道管理。钱包模式已经接入 Agent LLM、图片生成和视频任务代理；支付仍未接入。
 
 ## 技术栈

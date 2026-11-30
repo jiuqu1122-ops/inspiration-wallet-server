@@ -19,6 +19,7 @@ import {
   type CatalogPricingProfile,
 } from './pricing-center.js';
 import { validateGenericAsyncVideoConfig } from './video-adapters/generic-async-video.js';
+import { validateMikotoVideoConfig } from './video-adapters/mikoto-video.js';
 import { imageAdapterConfig } from './image-adapters/types.js';
 import {
   imageRouteExecutionMode,
@@ -431,15 +432,20 @@ export async function updateAdminAiRoute(
       };
     }
     if (input.adapterKey !== undefined) data.adapterKey = input.adapterKey;
-    if (input.adapterConfig !== undefined) {
+    if (input.adapterKey === 'MIKOTO_VIDEO' && current.adapterKey !== 'MIKOTO_VIDEO'
+      && input.adapterConfig === undefined) {
+      data.adapterConfig = toInputJson(validateMikotoVideoConfig({}));
+    } else if (input.adapterConfig !== undefined) {
       const nextAdapterKey = input.adapterKey === undefined ? current.adapterKey : input.adapterKey;
       data.adapterConfig = input.adapterConfig === null
         ? Prisma.DbNull
-        : nextAdapterKey === 'GENERIC_ASYNC_VIDEO' || nextAdapterKey === 'AI_MEDIA_VIDEOS_API'
-          ? toInputJson(validateGenericAsyncVideoConfig(input.adapterConfig))
-          : nextAdapterKey === 'GENERIC_OPENAI_IMAGE' || nextAdapterKey === 'SEEDREAM_IMAGES_API'
-            ? toInputJson(imageAdapterConfig(input.adapterConfig))
-            : input.adapterConfig;
+        : nextAdapterKey === 'MIKOTO_VIDEO'
+          ? toInputJson(validateMikotoVideoConfig(input.adapterConfig))
+          : nextAdapterKey === 'GENERIC_ASYNC_VIDEO' || nextAdapterKey === 'AI_MEDIA_VIDEOS_API'
+            ? toInputJson(validateGenericAsyncVideoConfig(input.adapterConfig))
+            : nextAdapterKey === 'GENERIC_OPENAI_IMAGE' || nextAdapterKey === 'SEEDREAM_IMAGES_API'
+              ? toInputJson(imageAdapterConfig(input.adapterConfig))
+              : input.adapterConfig;
     }
     if (input.executionMode !== undefined) data.executionMode = input.executionMode;
     if (input.executionConfig !== undefined) {

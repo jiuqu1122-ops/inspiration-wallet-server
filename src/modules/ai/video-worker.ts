@@ -257,12 +257,12 @@ async function deferPoll(prisma: PrismaClient, task: ClaimedTask, error: unknown
   });
 }
 
-async function persistVideo(prisma: PrismaClient, task: ClaimedTask, source: string, headers?: HeadersInit) {
+async function persistVideo(prisma: PrismaClient, task: ClaimedTask, source: string, headers?: HeadersInit, pollAfterMs?: number) {
   let resultUrl: string;
   try {
     resultUrl = await mirrorGeneratedVideoResultToStorage(source, headers, `wallet-video:${task.id}`);
   } catch (error) {
-    await deferPoll(prisma, { ...task, status: 'PERSISTENCE_PENDING' }, error);
+    await deferPoll(prisma, { ...task, status: 'PERSISTENCE_PENDING' }, error, pollAfterMs);
     return;
   }
   await finishTask(prisma, task, resultUrl);
@@ -282,7 +282,7 @@ async function pollManagedVideo(prisma: PrismaClient, task: ClaimedTask, context
   if (status.state === 'completed') {
     if (!await writeTask(prisma, task, { status: 'PERSISTENCE_PENDING', lastPolledAt: new Date() })) return;
     const content = await adapter.fetchContent(context, upstreamTaskId, status);
-    await persistVideo(prisma, task, content.source, content.requestHeaders);
+    await persistVideo(prisma, task, content.source, content.requestHeaders, status.pollAfterMs);
     return;
   }
   await schedulePoll(prisma, task, status.pollAfterMs);

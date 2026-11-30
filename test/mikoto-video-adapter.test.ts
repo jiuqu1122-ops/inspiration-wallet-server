@@ -1,0 +1,146 @@
+import Fastify from 'fastify';
+import type { PrismaClient } from '@prisma/client';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { encryptProviderSecrets } from '../src/lib/provider-secrets.js';
+import { aiModelAdminRoutes } from '../src/modules/ai/model-admin-routes.js';
+import { genericAsyncVideoAdapter } from '../src/modules/ai/video-adapters/generic-async-video.js';
+import { mikotoVideoAdapter, validateMikotoVideoConfig } from '../src/modules/ai/video-adapters/mikoto-video.js';
+import { getVideoAdapter } from '../src/modules/ai/video-adapters/registry.js';
+import { normalizeManagedVideoRequest } from '../src/modules/ai/video-request.js';
+import { selectManagedVideoRoutes, type VideoRouteCandidate } from '../src/modules/ai/video-routing.js';
+
+vi.mock('../src/modules/ai/catalog-seed.js', () => ({ ensureAiCatalogSeeded: vi.fn(async () => {}) }));
+
+const provider = {
+  id: 'mikoto-channel', name: 'Mikoto video group', status: 'ACTIVE', baseUrl: 'https://8.8.8.8',
+  encryptedSecrets: encryptProviderSecrets({ apiKey: 'channel-video-key', headers: { 'X-Group-ID': 'video-group' } }),
+};
+const route: VideoRouteCandidate = {
+  id: 'mikoto-route', canonicalModelId: 'video-model', channelId: provider.id,
+  upstreamModelId: 'seedance-2.0-933', adapterKey: 'MIKOTO_VIDEO', adapterConfig: null,
+  enabled: true, upstreamAvailable: true, healthStatus: 'HEALTHY', priority: 100, channel: provider,
+};
+const context = { route, provider };
+const request = {
+  canonicalModelKey: 'configured-seedance', prompt: 'use the references in order', duration: 5,
+  resolution: '720p', aspectRatio: '16:9', inputMode: 'REF' as const, count: 1,
+  inputImages: ['https://files.example/person.jpg', 'https://files.example/scene.jpg'],
+  inputVideos: ['https://files.example/motion.mp4'], inputAudios: ['https://files.example/beat.mp3'],
+};
+const taskId = 'vid_00000000-0000-4000-8000-000000000001';
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe('Mikoto video group adapter', () => {
+  it.each([true, false, undefined])('uses the documented fields and preserves generateAudio=%s', async (generateAudio) => {
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      expect(String(url)).toBe('https://8.8.8.8/v1/videos/generations');
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer channel-video-key');
+      expect(headers.get('x-group-id')).toBe('video-group');
+      expect(JSON.parse(String(init?.body))).toEqual({
+        model: 'seedance-2.0-933', prompt: request.prompt, duration: 5, ratio: '16:9', resolution: '720p',
+        images: request.inputImages, videos: request.inputVideos, audios: request.inputAudios,
+        ...(generateAudio !== undefined ? { generate_audio: generateAudio } : {}),
+      });
+      return Response.json({ code: 200, id: 'other-upstream-id', task_id: taskId, data: { status: 'queued' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(mikotoVideoAdapter.submit(context, { ...request, generateAudio }, 0, 'stable-key'))
+      .resolves.toMatchObject({ upstreamTaskId: taskId, pollAfterMs: 5_000 });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('uses the model duration default and keeps explicit audio settings through normalization', () => {
+    const normalized = normalizeManagedVideoRequest({ ...request, model: 'configured-seedance', duration: undefined, generateAudio: false },
+      'configured-seedance', { supportedDurations: [5], maxReferenceImages: 9,
+        maxReferenceVideos: 3, maxReferenceAudios: 3 });
+    expect(normalized.generateAudio).toBe(false);
+    expect(normalized.duration).toBe(5);
+    expect(getVideoAdapter('MIKOTO_VIDEO')).toBe(mikotoVideoAdapter);
+    expect(mikotoVideoAdapter.canHandleRequest(context, { ...request, duration: undefined })).toBe(false);
+    expect(genericAsyncVideoAdapter.canHandleRequest(context, { ...request, generateAudio: true })).toBe(false);
+    expect(getVideoAdapter('LEGACY_VIDEO')?.canHandleRequest(context, { ...request, generateAudio: false })).toBe(false);
+  });
+
+  it.each([
+    ['queued', 'processing'], ['in_progress', 'processing'], ['completed', 'completed'], ['failed', 'failed'],
+  ])('uses nested data.status=%s, ignoring the envelope status', async (status, state) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      expect(String(url)).toBe(`https://8.8.8.8/v1/videos/${taskId}`);
+      expect(new Headers(init?.headers).get('x-group-id')).toBe('video-group');
+      return Response.json({ code: 200, status: 'failed', data: { status, result: { video_url: 'https://1.1.1.1/video.mp4' } } });
+    }));
+    await expect(mikotoVideoAdapter.poll(context, taskId)).resolves.toMatchObject({ state, pollAfterMs: 5_000 });
+  });
+
+  it('continues polling the original task if a completed response has no download URL yet', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 200, data: { status: 'completed' } })));
+    await expect(mikotoVideoAdapter.poll(context, taskId)).resolves.toMatchObject({ state: 'processing' });
+  });
+
+  it.each(['data:image/png;base64,eA==', 'blob:reference', 'C:\\reference.png', 'https://key:secret@files.example/image.jpg'])
+    ('rejects invalid reference sources before dispatch: %s', async (source) => {
+      const fetchMock = vi.fn();
+      vi.stubGlobal('fetch', fetchMock);
+      await expect(mikotoVideoAdapter.submit(context, { ...request, inputImages: [source] }, 0, 'key'))
+        .rejects.toMatchObject({ status: 422, deliveryState: 'not-accepted' });
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+  it.each([429, 502, 503, 504])('keeps HTTP %s recoverable and honors Retry-After', async (status) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('retry later', { status, headers: { 'retry-after': '10' } })));
+    await expect(mikotoVideoAdapter.poll(context, taskId))
+      .resolves.toMatchObject({ state: 'processing', pollAfterMs: 10_000 });
+  });
+
+  it.each(['https://1.1.1.1/video.mp4?sign=abc%2Fdef&expires=123', 'https://8.8.8.8/video.mp4?sign=abc'])
+    ('keeps the signed URL intact without forwarding any API credentials: %s', async (source) => {
+      await expect(mikotoVideoAdapter.fetchContent(context, taskId, {
+        state: 'completed', upstreamStatus: 'completed', upstreamPayload: { data: { result: { video_url: source } } },
+      })).resolves.toEqual({ source });
+    });
+
+  it.each(['data:video/mp4;base64,eA==', 'file:///C:/video.mp4', 'https://user:password@1.1.1.1/video.mp4'])
+    ('rejects a non-public or credential-bearing URL: %s', async (source) => {
+      await expect(mikotoVideoAdapter.fetchContent(context, taskId, {
+        state: 'completed', upstreamStatus: 'completed', upstreamPayload: { data: { result: { video_url: source } } },
+      })).rejects.toThrow();
+    });
+
+  it('honors per-model reference limits instead of inferring capabilities from the adapter name', () => {
+    const base = { ...request, inputVideos: [], inputAudios: [] };
+    const candidates = [{ ...route, capabilitiesOverride: { maxReferenceImages: 9, maxReferenceVideos: 0, maxReferenceAudios: 3 } }];
+    expect(selectManagedVideoRoutes(candidates, 'video-model', {}, base)).toHaveLength(1);
+    expect(selectManagedVideoRoutes(candidates, 'video-model', {}, request)).toHaveLength(0);
+  });
+
+  it('supports a configurable audio default while an explicit false takes priority', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      expect(JSON.parse(String(init?.body)).generate_audio).toBe(false);
+      return Response.json({ task_id: taskId });
+    }));
+    await mikotoVideoAdapter.submit({ ...context, route: { ...route, adapterConfig: { defaultGenerateAudio: true } } },
+      { ...request, generateAudio: false }, 0, 'key');
+  });
+
+  it.each([{}, undefined])('applies the Mikoto preset without inheriting old Generic config: %s', async (adapterConfig) => {
+    const savedRoute = { ...route, updatedAt: new Date(), adapterKey: 'GENERIC_ASYNC_VIDEO', canonicalModel: { modality: 'video' },
+      adapterConfig: { taskIdPath: 'id', statusPath: 'status', requiresVideoAvailable: true } };
+    const updateMany = vi.fn(async () => ({ count: 1 }));
+    const transaction = { aiModelRoute: {
+      findUnique: vi.fn(async () => savedRoute), updateMany, findUniqueOrThrow: vi.fn(async () => savedRoute),
+    } };
+    const app = Fastify();
+    app.decorate('prisma', { $transaction: async (callback: (tx: typeof transaction) => unknown) => callback(transaction) } as unknown as PrismaClient);
+    await app.register(aiModelAdminRoutes, { prefix: '/v1/admin/ai-models' });
+    try {
+      const response = await app.inject({ method: 'PATCH', url: `/v1/admin/ai-models/routes/${route.id}`,
+        payload: { adapterKey: 'MIKOTO_VIDEO', ...(adapterConfig !== undefined ? { adapterConfig } : {}) } });
+      expect(response.statusCode, response.body).toBe(200);
+      expect(updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: {
+        adapterKey: 'MIKOTO_VIDEO', adapterConfig: validateMikotoVideoConfig({}),
+      } }));
+    } finally { await app.close(); }
+  });
+});

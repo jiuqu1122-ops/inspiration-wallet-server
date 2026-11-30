@@ -86,6 +86,17 @@ describe('generated video OSS mirroring', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['<html>expired signed link</html>', '{"error":"expired"}'])(
+    'rejects an error body even if the download declares video/mp4: %s', async (body) => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(body, {
+        headers: { 'content-type': 'video/mp4' },
+      })));
+      await expect(mirrorGeneratedVideoResultToOss('https://1.1.1.1/expired.mp4'))
+        .rejects.toThrow('valid video bytes');
+      expect(bridgeMocks.uploadMedia).not.toHaveBeenCalled();
+    },
+  );
+
   it('does not share a mirror between distinct task-scoped video results', async () => {
     const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d69736f32', 'hex');
     const fetchMock = vi.fn(async () => new Response(mp4, {

@@ -8,8 +8,8 @@ import type { VideoAdapter } from './types.js';
 export const legacyVideoAdapter: VideoAdapter = {
   key: 'LEGACY_VIDEO',
   executionMode: 'legacy-delegate',
-  canHandleRequest(context) {
-    return Boolean(context.route.upstreamModelId.trim());
+  canHandleRequest(context, request) {
+    return request.generateAudio === undefined && Boolean(context.route.upstreamModelId.trim());
   },
   async submit() {
     throw new Error('LEGACY_VIDEO submissions are delegated to the legacy video executor');

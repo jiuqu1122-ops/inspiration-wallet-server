@@ -7738,6 +7738,7 @@ export type VideoInput = {
   resolution?: string | undefined;
   duration?: number | undefined;
   inputMode?: 'REF' | 'FLF' | undefined;
+  generateAudio?: boolean | undefined;
   count: number;
 };
 
@@ -8468,6 +8469,9 @@ export async function executeWalletVideoGeneration(prisma: PrismaClient, input: 
         .filter(candidate => candidate.channel && getVideoAdapter(candidate.adapterKey)?.executionMode === 'async-task')
         .map(candidate => candidate.id)
       : [];
+    if (input.generateAudio !== undefined && genericRouteIds.length === 0) {
+      throw new CloudAiError('invalid_request', '当前视频渠道不支持设置生成音频，请配置支持该参数的适配器', 400);
+    }
     if (Date.now() >= admissionDeadline) {
       throw new CloudAiError('video_admission_expired', '视频提交校验超时，任务未受理', 408);
     }

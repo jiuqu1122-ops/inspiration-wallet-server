@@ -84,6 +84,7 @@ const videoAdapterKeys = [
   'VEO_VIDEO',
   'KLING_VIDEO',
   'GENERIC_ASYNC_VIDEO',
+  'MIKOTO_VIDEO',
   'OPENAI_COMPATIBLE_VIDEO',
 ] as const;
 const adapterKeySchema = z.union([

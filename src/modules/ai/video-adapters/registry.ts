@@ -1,9 +1,11 @@
 import { genericAsyncVideoAdapter } from './generic-async-video.js';
 import { legacyVideoAdapter } from './legacy-video.js';
+import { mikotoVideoAdapter } from './mikoto-video.js';
 import type { VideoAdapter } from './types.js';
 
 const adapters = new Map<string, VideoAdapter>([
   [genericAsyncVideoAdapter.key, genericAsyncVideoAdapter],
+  [mikotoVideoAdapter.key, mikotoVideoAdapter],
   ['AI_MEDIA_VIDEOS_API', genericAsyncVideoAdapter],
   [legacyVideoAdapter.key, legacyVideoAdapter],
   // Existing adapters are retained as explicit compatibility protocols until
