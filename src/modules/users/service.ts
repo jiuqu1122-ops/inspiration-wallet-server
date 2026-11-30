@@ -1,9 +1,9 @@
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { serializeWalletBalance } from '../wallets/serialization.js';
 import { ensureReferralProfile, getMembershipForUser, getReferralBindingEligibility } from '../membership/service.js';
 
 export async function getAccountSnapshot(
-  prisma: PrismaClient,
+  prisma: Prisma.TransactionClient,
   userId: string,
   licenseId?: string,
 ) {
