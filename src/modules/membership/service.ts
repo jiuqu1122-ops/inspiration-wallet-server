@@ -15,17 +15,14 @@ function normalizeInviteCode(value: string) {
   return value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-export async function ensureReferralProfile(prisma: PrismaClient, userId: string) {
+export async function ensureReferralProfile(prisma: PrismaLike, userId: string) {
   const existing = await prisma.referralProfile.findUnique({ where: { userId } });
   if (existing) return existing;
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    try {
-      return await prisma.referralProfile.create({ data: { userId, inviteCode: inviteCode() } });
-    } catch (error) {
-      if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
-      const retry = await prisma.referralProfile.findUnique({ where: { userId } });
-      if (retry) return retry;
-    }
+    // A unique violation would abort an enclosing PostgreSQL transaction.
+    await prisma.referralProfile.createMany({ data: { userId, inviteCode: inviteCode() }, skipDuplicates: true });
+    const profile = await prisma.referralProfile.findUnique({ where: { userId } });
+    if (profile) return profile;
   }
   throw new Error('Could not allocate an invite code');
 }
@@ -437,7 +434,7 @@ const safeQuotaNumber = (value: bigint) => Number(
 );
 
 async function summarizeMembershipQuotas(
-  prisma: PrismaClient,
+  prisma: PrismaLike,
   userId: string,
   membershipStartsAt: Date,
   definitions: MembershipQuotaDefinition[],
@@ -516,7 +513,7 @@ export async function getMembershipPlans(prisma: PrismaClient) {
   }));
 }
 
-export async function getMembershipForUser(prisma: PrismaClient, userId: string, now = new Date()) {
+export async function getMembershipForUser(prisma: PrismaLike, userId: string, now = new Date()) {
   const membership = await prisma.userMembership.findFirst({
     where: { userId, status: 'ACTIVE', expiresAt: { gt: now } },
     orderBy: { expiresAt: 'desc' },

@@ -52,81 +52,89 @@ export async function resolveLicenseIdentity(
   app: FastifyInstance,
   verified: VerifiedLicenseWithCustomer,
   markExchanged = false,
+  transaction?: Prisma.TransactionClient,
 ) {
-  const now = markExchanged ? new Date() : undefined;
-
+  if (transaction) return resolveLicenseIdentityInTransaction(transaction, verified, markExchanged);
   return app.prisma.$transaction(
-    async (transaction) => {
-      const existing = await transaction.license.findUnique({
-        where: { codeHash: verified.codeHash },
-        include: { user: { select: { status: true } } },
-      });
-
-      if (existing) {
-        assertActiveIdentity(existing);
-        const license = await transaction.license.update({
-          where: { id: existing.id },
-          data: {
-            customer: verified.customer,
-            machineIdHash: verified.machineIdHash,
-            edition: verified.edition,
-            features: verified.features,
-            expiresAt: verified.expiresAt,
-            ...(now ? { lastExchangedAt: now } : {}),
-          },
-        });
-        return { userId: existing.userId, licenseId: license.id };
-      }
-
-      const priorMachineLicense = verified.machineIdHash ? await transaction.license.findFirst({
-        where: { machineIdHash: verified.machineIdHash },
-        orderBy: { createdAt: 'desc' },
-        include: { user: { select: { status: true } } },
-      }) : null;
-
-      let userId: string;
-      if (priorMachineLicense) {
-        if (priorMachineLicense.user.status !== 'ACTIVE') {
-          throw new AuthFlowError('account_disabled', 'The account is disabled', 403);
-        }
-        userId = priorMachineLicense.userId;
-      } else {
-        const user = await transaction.user.create({
-          data: { wallet: { create: {} } },
-          select: { id: true },
-        });
-        userId = user.id;
-      }
-
-      const license = await transaction.license.create({
-        data: {
-          codeHash: verified.codeHash,
-          customer: verified.customer,
-          machineIdHash: verified.machineIdHash,
-          userId,
-          status: 'ACTIVE',
-          edition: verified.edition,
-          features: verified.features,
-          expiresAt: verified.expiresAt,
-          ...(now ? { lastExchangedAt: now } : {}),
-        },
-        select: { id: true },
-      });
-      return { userId, licenseId: license.id };
-    },
+    (client) => resolveLicenseIdentityInTransaction(client, verified, markExchanged),
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
   );
 }
 
+async function resolveLicenseIdentityInTransaction(
+  transaction: Prisma.TransactionClient,
+  verified: VerifiedLicenseWithCustomer,
+  markExchanged: boolean,
+) {
+  const now = markExchanged ? new Date() : undefined;
+  const existing = await transaction.license.findUnique({
+    where: { codeHash: verified.codeHash },
+    include: { user: { select: { status: true } } },
+  });
+
+  if (existing) {
+    assertActiveIdentity(existing);
+    const license = await transaction.license.update({
+      where: { id: existing.id },
+      data: {
+        customer: verified.customer,
+        machineIdHash: verified.machineIdHash,
+        edition: verified.edition,
+        features: verified.features,
+        expiresAt: verified.expiresAt,
+        ...(now ? { lastExchangedAt: now } : {}),
+      },
+    });
+    return { userId: existing.userId, licenseId: license.id };
+  }
+
+  const priorMachineLicense = verified.machineIdHash ? await transaction.license.findFirst({
+    where: { machineIdHash: verified.machineIdHash },
+    orderBy: { createdAt: 'desc' },
+    include: { user: { select: { status: true } } },
+  }) : null;
+
+  let userId: string;
+  if (priorMachineLicense) {
+    if (priorMachineLicense.user.status !== 'ACTIVE') {
+      throw new AuthFlowError('account_disabled', 'The account is disabled', 403);
+    }
+    userId = priorMachineLicense.userId;
+  } else {
+    const user = await transaction.user.create({
+      data: { wallet: { create: {} } },
+      select: { id: true },
+    });
+    userId = user.id;
+  }
+
+  const license = await transaction.license.create({
+    data: {
+      codeHash: verified.codeHash,
+      customer: verified.customer,
+      machineIdHash: verified.machineIdHash,
+      userId,
+      status: 'ACTIVE',
+      edition: verified.edition,
+      features: verified.features,
+      expiresAt: verified.expiresAt,
+      ...(now ? { lastExchangedAt: now } : {}),
+    },
+    select: { id: true },
+  });
+  return { userId, licenseId: license.id };
+}
+
 async function createSession(
   app: FastifyInstance,
+  prisma: Prisma.TransactionClient,
   userId: string,
   licenseId: string | null,
   licenseExpiresAt: Date | null,
 ) {
   const sessionId = randomUUID();
   const tokens = createTokenPair(app, userId, sessionId, licenseId);
-  await app.prisma.authSession.create({
+  await prisma.authSession.create({
     data: {
       id: sessionId,
       userId,
@@ -141,13 +149,15 @@ async function createSession(
 export async function exchangeLicense(
   app: FastifyInstance,
   input: { license: string; machineId?: string | undefined },
+  transaction?: Prisma.TransactionClient,
 ) {
+  const prisma = transaction ?? app.prisma;
   const verified = verifySignedLicenseForProvision(input.license, input.machineId);
   let identity: { userId: string; licenseId: string };
   try {
-    identity = await resolveLicenseIdentity(app, verified, true);
+    identity = await resolveLicenseIdentity(app, verified, true, transaction);
   } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+    if (!transaction && error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
       const existing = await app.prisma.license.findUnique({
         where: { codeHash: verified.codeHash },
         include: { user: { select: { status: true } } },
@@ -164,11 +174,12 @@ export async function exchangeLicense(
 
   const tokens = await createSession(
     app,
+    prisma,
     identity.userId,
     identity.licenseId,
     verified.expiresAt,
   );
-  const account = await getAccountSnapshot(app.prisma, identity.userId, identity.licenseId);
+  const account = await getAccountSnapshot(prisma, identity.userId, identity.licenseId);
   if (!account) {
     throw new Error('Account snapshot could not be created');
   }
@@ -184,9 +195,13 @@ export async function exchangeLicense(
 }
 
 /** New account authentication path. License remains optional for old clients. */
-export async function createAccountSession(app: FastifyInstance, userId: string) {
-  const tokens = await createSession(app, userId, null, null);
-  const account = await getAccountSnapshot(app.prisma, userId);
+export async function createAccountSession(
+  app: FastifyInstance,
+  userId: string,
+  prisma: Prisma.TransactionClient = app.prisma,
+) {
+  const tokens = await createSession(app, prisma, userId, null, null);
+  const account = await getAccountSnapshot(prisma, userId);
   if (!account) throw new Error('Account snapshot could not be created');
   return {
     tokenType: 'Bearer' as const,

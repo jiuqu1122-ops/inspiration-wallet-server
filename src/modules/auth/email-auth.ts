@@ -127,48 +127,45 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
       throw new AuthFlowError('invalid_invite_code', 'Invite code is invalid', 400);
     }
   }
-  const challenge = await app.prisma.emailVerificationChallenge.findUnique({
-    where: { id: input.challengeId },
-  });
-  const now = new Date();
-  if (
-    !challenge
-    || challenge.email !== email
-    || challenge.consumedAt
-    || challenge.expiresAt <= now
-    || challenge.attempts >= maxCodeAttempts
-  ) {
-    throw new AuthFlowError('invalid_email_code', 'Verification code is invalid or expired', 400);
-  }
-
-  const presentedHash = codeHash(challenge.id, email, input.code);
-  if (!hashMatches(challenge.codeHash, presentedHash)) {
-    await app.prisma.emailVerificationChallenge.update({
-      where: { id: challenge.id },
-      data: {
-        attempts: { increment: 1 },
-        ...(challenge.attempts + 1 >= maxCodeAttempts ? { consumedAt: now } : {}),
-      },
-    });
-    throw new AuthFlowError('invalid_email_code', 'Verification code is invalid or expired', 400);
-  }
-
-  const consumed = await app.prisma.emailVerificationChallenge.updateMany({
-    where: { id: challenge.id, consumedAt: null },
-    data: { consumedAt: now },
-  });
-  if (consumed.count !== 1) {
-    throw new AuthFlowError('email_code_reused', 'Verification code was already used', 400);
-  }
-
   const machineId = input.machineId?.trim().toLowerCase();
   const machineIdHash = machineId ? hashLicenseMachineId(machineId) : null;
-  const legacy = input.legacyLicense
-    ? verifySignedLicenseForMigration(input.legacyLicense, machineId)
-    : null;
 
-  const result = await app.prisma.$transaction(
+  const verifyAndSignIn = () => app.prisma.$transaction(
     async (transaction) => {
+      const challenge = await transaction.emailVerificationChallenge.findUnique({
+        where: { id: input.challengeId },
+      });
+      const now = new Date();
+      if (!challenge || challenge.email !== email || challenge.consumedAt
+        || challenge.expiresAt <= now || challenge.attempts >= maxCodeAttempts) {
+        return null;
+      }
+
+      const presentedHash = codeHash(challenge.id, email, input.code);
+      if (!hashMatches(challenge.codeHash, presentedHash)) {
+        await transaction.emailVerificationChallenge.update({
+          where: { id: challenge.id },
+          data: {
+            attempts: { increment: 1 },
+            ...(challenge.attempts + 1 === maxCodeAttempts ? { consumedAt: now } : {}),
+          },
+        });
+        // Commit failed attempts so retrying a login cannot reset the attempt limit.
+        return null;
+      }
+
+      // Concurrent submissions contend for this write. Only a committed login consumes the code.
+      const consumed = await transaction.emailVerificationChallenge.updateMany({
+        where: { id: challenge.id, consumedAt: null },
+        data: { consumedAt: now },
+      });
+      if (consumed.count !== 1) {
+        throw new AuthFlowError('email_code_reused', 'Verification code was already used', 400);
+      }
+
+      const legacy = input.legacyLicense
+        ? verifySignedLicenseForMigration(input.legacyLicense, machineId)
+        : null;
       const [emailUser, legacyLicense, priorMachineLicense] = await Promise.all([
         transaction.user.findUnique({ where: { email } }),
         legacy
@@ -304,42 +301,47 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
         },
       });
 
+      const authentication = canSignServerLicenses()
+        ? await (async () => {
+            const license = signServerLicense({
+              licenseId: deviceLicense.id,
+              customer: displayName,
+              machineId,
+              edition: 'enterprise',
+              features: ['*'],
+              expiresAt: deviceLicenseExpiresAt,
+            });
+            return { license, ...(await exchangeLicense(app, { license, machineId }, transaction)) };
+          })()
+        : await createAccountSession(app, user.id, transaction);
       return {
-        user,
-        deviceLicense,
-        isNewAccount,
-        referral,
-        deviceLicenseExpiresAt,
+        ...authentication,
+        registration: {
+          isNewAccount,
+          email,
+          displayName: user.displayName,
+          edition: 'enterprise',
+          expiresAt: user.entitlementExpiresAt?.toISOString() ?? null,
+          referral: referral?.reward ?? null,
+        },
       };
     },
     { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
   );
 
-  const authentication = canSignServerLicenses()
-    ? await (async () => {
-        const license = signServerLicense({
-          licenseId: result.deviceLicense.id,
-          customer: result.user.displayName ?? email,
-          machineId,
-          edition: 'enterprise',
-          features: ['*'],
-          expiresAt: result.deviceLicenseExpiresAt,
-        });
-        return { license, ...(await exchangeLicense(app, { license, machineId })) };
-      })()
-    : await createAccountSession(app, result.user.id);
-
-  return {
-    ...authentication,
-    registration: {
-      isNewAccount: result.isNewAccount,
-      email,
-      displayName: result.user.displayName,
-      edition: 'enterprise',
-      expiresAt: result.user.entitlementExpiresAt?.toISOString() ?? null,
-      referral: result.referral?.reward ?? null,
-    },
-  };
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const result = await verifyAndSignIn();
+      if (!result) {
+        throw new AuthFlowError('invalid_email_code', 'Verification code is invalid or expired', 400);
+      }
+      return result;
+    } catch (error) {
+      if (attempt >= 2 || !(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2034') {
+        throw error;
+      }
+    }
+  }
 }
 
 export async function syncEmailLicense(
