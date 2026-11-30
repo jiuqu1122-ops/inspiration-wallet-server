@@ -69,8 +69,13 @@ function retryAt(task: AiVideoTask, hint?: unknown, slow = false) {
   return nextAt(Math.max(minimum, clampVideoPollAfterMs(hint, minimum)));
 }
 
-function diagnose(error: unknown, stage: 'video_submit' | 'video_task') {
-  return buildFailureDiagnostic(error, { stage });
+function diagnose(error: unknown, stage: 'video_submit' | 'video_task', task: ClaimedTask) {
+  let resolution: string | undefined;
+  try {
+    const dispatch = openVideoDispatch(task.request);
+    resolution = dispatch?.normalizedInput?.resolution ?? dispatch?.input.resolution;
+  } catch { /* A historical dispatch must not prevent failure settlement. */ }
+  return buildFailureDiagnostic(error, { stage, resolution });
 }
 
 function retryableStatus(error: unknown) {
@@ -95,7 +100,7 @@ function failedBeforeVideoSend(error: unknown, depth = 0): boolean {
 async function retrySubmission(prisma: PrismaClient, task: ClaimedTask, error: unknown) {
   await writeTask(prisma, task, {
     status: 'QUEUED', nextPollAt: retryAt(task), retryCount: { increment: 1 },
-    failureDiagnostic: diagnose(error, 'video_submit'),
+    failureDiagnostic: diagnose(error, 'video_submit', task),
   });
 }
 
@@ -133,7 +138,7 @@ async function finishTask(prisma: PrismaClient, task: ClaimedTask, resultUrl: st
     videoAvailable: success,
     resultUrl: success ? resultUrl : null,
     resultObjectKey: key ? `generated-videos/${key}` : null,
-    failureDiagnostic: success ? Prisma.DbNull : diagnose(error, task.upstreamTaskId ? 'video_task' : 'video_submit'),
+    failureDiagnostic: success ? Prisma.DbNull : diagnose(error, task.upstreamTaskId ? 'video_task' : 'video_submit', task),
     completedAt: new Date(), nextPollAt: null, deliverySource: null,
   });
   if (updated) await settleVideoRequestIfTerminal(prisma, task.requestId);
@@ -146,7 +151,7 @@ async function pendingReceipt(prisma: PrismaClient, task: ClaimedTask, error?: u
     status: 'SUBMISSION_PENDING',
     nextPollAt: canLookup ? retryAt(task, undefined, true) : null,
     retryCount: { increment: 1 },
-    failureDiagnostic: diagnose(error, 'video_submit'),
+    failureDiagnostic: diagnose(error, 'video_submit', task),
   });
 }
 
@@ -252,7 +257,7 @@ async function deferPoll(prisma: PrismaClient, task: ClaimedTask, error: unknown
   const slow = !retryableStatus(error) || Date.now() - stalledSince.getTime() > DIAGNOSTIC_AFTER_MS;
   await writeTask(prisma, task, {
     status: slow ? 'CONFIRMATION_REQUIRED' : task.status === 'PERSISTENCE_PENDING' ? task.status : 'PROCESSING',
-    failureDiagnostic: diagnose(error, 'video_task'),
+    failureDiagnostic: diagnose(error, 'video_task', task),
     nextPollAt: retryAt(task, hint, slow), retryCount: { increment: 1 },
   });
 }
@@ -356,7 +361,7 @@ export async function processVideoTask(prisma: PrismaClient, task: ClaimedTask) 
     // An in-flight submit is never replayed regardless of when the DB failed.
     await writeTask(prisma, task, {
       nextPollAt: retryAt(task, undefined, true), retryCount: { increment: 1 },
-      failureDiagnostic: diagnose(error, task.upstreamTaskId ? 'video_task' : 'video_submit'),
+      failureDiagnostic: diagnose(error, task.upstreamTaskId ? 'video_task' : 'video_submit', task),
     }).catch(() => {});
     logVideoEvent('video_worker_step_failed', { taskId: task.id });
   } finally {

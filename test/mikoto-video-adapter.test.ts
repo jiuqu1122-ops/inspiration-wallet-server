@@ -8,6 +8,7 @@ import { mikotoVideoAdapter, validateMikotoVideoConfig } from '../src/modules/ai
 import { getVideoAdapter } from '../src/modules/ai/video-adapters/registry.js';
 import { normalizeManagedVideoRequest } from '../src/modules/ai/video-request.js';
 import { selectManagedVideoRoutes, type VideoRouteCandidate } from '../src/modules/ai/video-routing.js';
+import { buildFailureDiagnostic } from '../src/modules/ai/failure-diagnostic.js';
 
 vi.mock('../src/modules/ai/catalog-seed.js', () => ({ ensureAiCatalogSeeded: vi.fn(async () => {}) }));
 
@@ -77,6 +78,35 @@ describe('Mikoto video group adapter', () => {
   it('continues polling the original task if a completed response has no download URL yet', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 200, data: { status: 'completed' } })));
     await expect(mikotoVideoAdapter.poll(context, taskId)).resolves.toMatchObject({ state: 'processing' });
+  });
+
+  it.each([
+    [{ error: 'Unsupported video request field n; prompt=private-words https://private.test/?sign=private-sign' }, 'PROVIDER_INVALID_REQUEST'],
+    [{ error: { code: 'content_policy_violation', message: 'private-words' } }, 'PROVIDER_CONTENT_REJECTED'],
+    [{ failure_reason: 'insufficient balance private-words' }, 'PROVIDER_QUOTA_EXCEEDED'],
+    [{ message: 'task timed out private-words' }, 'PROVIDER_TIMEOUT'],
+    [{ error: { code: 'invalid_api_key', message: 'private-words' } }, 'PROVIDER_AUTH_FAILED'],
+    [{}, 'VIDEO_UPSTREAM_FAILED'],
+  ])('classifies a failed HTTP 200 task without discarding its nested reason: %s', async (failure, code) => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ code: 200, data: { id: taskId, status: 'failed', ...failure } })));
+    const result = await mikotoVideoAdapter.poll(context, taskId);
+    expect(result.state).toBe('failed');
+    const diagnostic = buildFailureDiagnostic(result.error, { stage: 'video_task', resolution: '720p' });
+    expect(diagnostic).toMatchObject({ code, httpStatus: null, resolution: '720p', stage: 'video_task' });
+    expect(JSON.stringify(diagnostic)).not.toMatch(/private-words|private-sign|private\.test|upstreamPayload/);
+    if (code === 'PROVIDER_INVALID_REQUEST') expect(diagnostic.detail).toBe('The upstream provider rejected a model parameter or output setting.');
+  });
+
+  it('classifies an HTTP rejection from its error body without persisting a raw upstream message', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ error: {
+      code: 'content_policy_violation', message: 'private-prompt and sk-private-key',
+    } }, { status: 400 })));
+    let failure: unknown;
+    try { await mikotoVideoAdapter.submit(context, request, 0, 'key'); }
+    catch (error) { failure = error; }
+    const diagnostic = buildFailureDiagnostic(failure, { stage: 'video_submit' });
+    expect(diagnostic).toMatchObject({ code: 'PROVIDER_CONTENT_REJECTED', httpStatus: 400 });
+    expect(JSON.stringify(diagnostic)).not.toMatch(/private-prompt|sk-private-key/);
   });
 
   it.each(['data:image/png;base64,eA==', 'blob:reference', 'C:\\reference.png', 'https://key:secret@files.example/image.jpg'])

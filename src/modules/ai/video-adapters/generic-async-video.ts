@@ -317,7 +317,13 @@ export const genericAsyncVideoAdapter: VideoAdapter = {
       ...(Number.isFinite(pollAfterValue) && pollAfterValue >= 0 ? { pollAfterMs: pollAfterValue } : {}),
     };
     if (assetState === 'expired') return { state: 'failed', error: 'Video asset expired', ...common };
-    if (config.failedStatuses.includes(status)) return { state: 'failed', error: `Video task failed: ${status}`, ...common };
+    if (config.failedStatuses.includes(status)) return {
+      state: 'failed',
+      // Keep the response in memory until the worker creates an allowlisted
+      // diagnostic. Never persist or return the raw provider failure body.
+      error: Object.assign(new Error(`Video task failed: ${status}`), { payload }),
+      ...common,
+    };
     if (config.completedStatuses.includes(status)) {
       if (config.requiresVideoAvailable && videoAvailable !== true) return { state: 'processing', ...common };
       if (assetState === 'saving' || assetState === 'failed') return { state: 'processing', ...common };

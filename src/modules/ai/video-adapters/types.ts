@@ -30,7 +30,7 @@ export type VideoAdapterPollResult = {
   pollAfterMs?: number;
   contentSource?: string;
   upstreamPayload: unknown;
-  error?: string;
+  error?: string | Error;
 };
 
 export type VideoAdapterContext = {

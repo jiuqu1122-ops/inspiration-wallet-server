@@ -79,6 +79,24 @@ test('circular causes and throwing error getters cannot break failure handling',
   assert.equal(buildFailureDiagnostic(cyclic, { stage: 'text_request' }, now).code, 'NETWORK_ERROR');
   assert.doesNotThrow(() => buildFailureDiagnostic({ get message() { throw new Error('bad getter'); } }, { stage: 'text_request' }, now));
 });
+
+test('video error extraction is bounded, ignores echoed request content and handles malformed payloads', () => {
+  const payload: Record<string, unknown> = { data: {
+    status: 'failed', prompt: 'unsupported model', input: { message: 'content_policy_violation' },
+    result: { video_url: 'https://private.test/invalid-parameter?key=private-key' },
+  } };
+  payload.error = payload;
+  const error = Object.assign(new Error('Video task failed: failed'), { payload });
+  const diagnostic = buildFailureDiagnostic(error, { stage: 'video_task' }, now);
+  assert.equal(diagnostic.code, 'VIDEO_UPSTREAM_FAILED');
+  assert.deepEqual(readFailureDiagnostic(diagnostic), diagnostic);
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private-key|private\.test|unsupported model/);
+  assert.doesNotThrow(() => buildFailureDiagnostic({ message: 'Video task failed: failed', payload: {
+    get error() { throw new Error('hostile getter'); },
+  } }, { stage: 'video_task' }, now));
+  assert.equal(buildFailureDiagnostic({ payload: { error: 'unsupported model' } }, { stage: 'image_generation' }, now).code, 'GENERATION_FAILED');
+  assert.equal(buildFailureDiagnostic('Video asset expired', { stage: 'video_task' }, now).code, 'VIDEO_ASSET_EXPIRED');
+});
 test('retains safe MiniMax submission diagnostics for network and TLS errors', () => {
   for (const code of ['ECONNRESET', 'ERR_TLS_CERT_ALTNAME_INVALID']) {
     const connection = Object.assign(new Error('private network details'), { code });

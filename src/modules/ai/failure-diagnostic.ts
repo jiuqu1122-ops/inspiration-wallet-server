@@ -17,6 +17,8 @@ const KNOWN_MESSAGES: Record<string, string> = {
   PROVIDER_HTTP_ERROR: '上游 HTTP 请求失败',
   REQUEST_CANCELLED: '请求已取消',
   REQUEST_STALE: '任务长时间未完成，已自动释放预留积分',
+  VIDEO_UPSTREAM_FAILED: '上游视频任务失败，未提供可识别的具体原因',
+  VIDEO_ASSET_EXPIRED: '上游视频文件已过期，当前下载地址不可用',
   GENERATION_FAILED: '请求执行失败，未记录可安全展示的详细原因',
 };
 const SAFE_STAGES = new Set(['image_generation', 'text_request', 'video_submit', 'video_task', 'result_persistence', 'request_recovery',
@@ -101,6 +103,54 @@ const SAFE_FAILURE_DETAILS = new Set([
   'The upstream provider rejected the request under its content policy.',
 ]);
 
+/** Read only error fields; never classify prompts, request echoes or result URLs. */
+function videoFailureTexts(payload: unknown) {
+  const texts: string[] = [];
+  const queue = [{ value: payload, depth: 0 }];
+  const seen = new Set<object>();
+  let remaining = 8_000;
+  const add = (value: unknown) => {
+    if (typeof value !== 'string' || remaining <= 0) return;
+    const text = value.slice(0, Math.min(2_000, remaining));
+    texts.push(text);
+    remaining -= text.length;
+  };
+  const codes: Record<string, string> = {
+    insufficient_quota: 'insufficient_quota', insufficient_balance: 'insufficient_balance',
+    quota_not_enough: 'quota_not_enough', insufficient_credits: 'insufficient_balance',
+    content_policy_violation: 'content_policy_violation', content_policy_rejected: 'content_policy_rejected',
+    moderation_blocked: 'moderation_blocked', safety_system: 'safety_system',
+    invalid_request_error: 'invalid parameter', invalid_parameter: 'invalid parameter',
+    invalidparameter: 'invalid parameter', invalid_params: 'invalid parameter',
+    model_not_found: 'unsupported model', unsupported_model: 'unsupported model',
+    invalid_api_key: 'authentication failed', authentication_error: 'authentication failed',
+    permission_denied: 'permission denied', rate_limit_exceeded: 'rate limit exceeded',
+  };
+  for (let inspected = 0; queue.length && inspected < 24; inspected += 1) {
+    const item = queue.shift()!;
+    const value = item.value;
+    if (!value || typeof value !== 'object' || item.depth > 4 || seen.has(value)) continue;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        queue.push(...value.slice(0, 6).map((value: unknown) => ({ value, depth: item.depth + 1 })));
+        continue;
+      }
+      const record = value as Record<string, unknown>;
+      for (const key of ['code', 'error_code']) {
+        const code = record[key];
+        if (typeof code === 'string') add(codes[code.toLowerCase()]);
+      }
+      for (const key of ['error', 'message', 'msg', 'error_message', 'failure_reason', 'fail_reason', 'reason', 'detail']) add(record[key]);
+      for (const key of ['error', 'data', 'result', 'details', 'errors']) {
+        const child = record[key];
+        if (child && typeof child === 'object') queue.push({ value: child, depth: item.depth + 1 });
+      }
+    } catch { /* Hostile error getters must not prevent releasing the reserve. */ }
+  }
+  return texts;
+}
+
 function safeFailureDetail(text: string, code: string): string | null {
   // Upstream messages may echo prompts, API credentials or signed URLs. Store
   // only curated cause categories, never a raw response substring.
@@ -112,7 +162,7 @@ function safeFailureDetail(text: string, code: string): string | null {
   }
   if (/(?:prompt|input).{0,80}(?:token|context).{0,50}(?:limit|maximum|exceed)/i.test(text)) return 'The prompt exceeds the upstream model context limit.';
   if (/(?:unknown|unsupported|not supported|invalid).{0,50}(?:model)|(?:model).{0,50}(?:not found|unknown|unsupported)/i.test(text)) return 'The upstream provider does not recognize the configured model ID.';
-  if (/(?:unsupported|unknown|invalid|not allowed).{0,60}(?:parameter|field|aspect.ratio|resolution|quality)|(?:parameter|field|aspect.ratio|resolution|quality).{0,60}(?:unsupported|unknown|invalid)/i.test(text)) return 'The upstream provider rejected a model parameter or output setting.';
+  if (/(?:unsupported|unknown|invalid|not allowed).{0,60}(?:parameter|field|aspect.ratio|resolution|quality|duration|generate_audio)|(?:parameter|field|aspect.ratio|resolution|quality|duration|generate_audio).{0,60}(?:unsupported|unknown|invalid)/i.test(text)) return 'The upstream provider rejected a model parameter or output setting.';
   if (/(?:reference|input).{0,50}image.{0,50}(?:invalid|unsupported|too large|size|url|fetch|download)|(?:invalid|unsupported|too large).{0,50}(?:reference|input).{0,30}image/i.test(text)) return 'The upstream provider rejected or could not read a reference image.';
   if (/(?:content policy|moderation|safety|blocked|not allowed)/i.test(text)) return 'The upstream provider rejected the request under its content policy.';
   return null;
@@ -130,6 +180,7 @@ export function buildFailureDiagnostic(
   let persistence = false;
   let ark: ArkFailureDiagnostic | undefined;
   const texts: string[] = [];
+  const video = context.stage === 'video_submit' || context.stage === 'video_task';
   const visited = new Set<object>();
   try {
     let current: unknown = error;
@@ -141,6 +192,7 @@ export function buildFailureDiagnostic(
       if (depth === 0 && context.provider === 'volcengine-ark') ark = arkFailureFromResponse(value.responseValue);
       if (typeof value.message === 'string') texts.push(value.message.slice(0, 2_000));
       if (typeof value.name === 'string') texts.push(value.name.slice(0, 80));
+      if (video) texts.push(...videoFailureTexts(value.payload));
       const providerCode = imageProviderFailureCode(value.code);
       if (providerCode) texts.push(providerCode);
       if (typeof value.code === 'string' && SAFE_CAUSE_CODES.has(value.code)) causeCode = value.code;
@@ -167,6 +219,12 @@ export function buildFailureDiagnostic(
   else if (httpStatus === 402 || /\b(?:quota_not_enough|insufficient_quota|insufficient_balance)\b/i.test(text)) code = 'PROVIDER_QUOTA_EXCEEDED';
   else if (/\b(?:content_policy_violation|content_policy_rejected|moderation_blocked|safety_system)\b/i.test(text)
     || (httpStatus === 422 && /\bvideo description contains sensitive content\b/i.test(text))) code = 'PROVIDER_CONTENT_REJECTED';
+  else if (video && /(?:insufficient|not enough).{0,30}(?:balance|quota|credits)|(?:余额|额度|配额|积分).{0,12}(?:不足|耗尽)/i.test(text)) code = 'PROVIDER_QUOTA_EXCEEDED';
+  else if (video && /content policy|moderation|sensitive content|安全审核|敏感内容|违规内容|审核不通过/i.test(text)) code = 'PROVIDER_CONTENT_REJECTED';
+  else if (video && /(?:invalid|unsupported|unknown|missing|not supported).{0,60}(?:parameter|field|model|duration|resolution|ratio)|(?:parameter|field|model|duration|resolution|ratio).{0,60}(?:invalid|unsupported|not supported|not found)|(?:不支持|无效|非法|缺少).{0,20}(?:参数|字段|模型|时长|分辨率)|(?:参数|字段|模型|时长|分辨率).{0,20}(?:不支持|无效|非法)/i.test(text)) code = 'PROVIDER_INVALID_REQUEST';
+  else if (video && /authentication failed|invalid api.?key|permission denied|(?:密钥|鉴权|认证|分组).{0,20}(?:错误|无效|无权限)/i.test(text)) code = 'PROVIDER_AUTH_FAILED';
+  else if (video && /rate.?limit|too many requests|请求限流/i.test(text)) code = 'PROVIDER_RATE_LIMITED';
+  else if (video && /Video asset expired/i.test(text)) code = 'VIDEO_ASSET_EXPIRED';
   else if (/too large|size is invalid|exceeds? (?:the )?(?:size|byte)|大小超|超出.{0,8}限制/i.test(text)) code = 'IMAGE_SIZE_LIMIT';
   else if (/valid image bytes|empty image bytes|content-length mismatch|no bytes|没有返回图片数据/i.test(text)) code = 'IMAGE_INVALID_CONTENT';
   else if (/cancelled|canceled|已取消/i.test(text)) code = 'REQUEST_CANCELLED';
@@ -179,6 +237,7 @@ export function buildFailureDiagnostic(
   else if (httpStatus !== null) code = 'PROVIDER_HTTP_ERROR';
   else if (/fetch failed|ECONN|EAI_AGAIN|ENOTFOUND|socket|network|网络/i.test(`${text} ${causeCode || ''}`)) code = 'NETWORK_ERROR';
   else if (persistence || /could not be persisted to object storage/i.test(text)) code = 'IMAGE_RESULT_PERSISTENCE_FAILED';
+  else if (video && /Video task failed:/i.test(text)) code = 'VIDEO_UPSTREAM_FAILED';
   const resolution = typeof context.resolution === 'string' && /^(?:\d{1,4}[kp]|\d{1,5}x\d{1,5})$/i.test(context.resolution.trim())
     ? context.resolution.trim() : null;
   return {

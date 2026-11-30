@@ -466,4 +466,50 @@ describe('durable wallet video workflow', () => {
     expect(await prisma.walletLedger.count({ where: { requestId: record.id, type: 'REFUND' } })).toBe(1);
     expect(await prisma.wallet.findUnique({ where: { userId: owner } }).then(row => row?.lifetimeConsumed.toNumber())).toBe(0);
   });
+
+  it.each([
+    [undefined, 'VIDEO_UPSTREAM_FAILED'],
+    [{ code: 'invalid_parameter', message: 'Unsupported duration private-prompt https://private.test/?signature=secret-reason' }, 'PROVIDER_INVALID_REQUEST'],
+  ])('preserves the Mikoto failure category and resolution while releasing the reserve exactly once: %s', async (failure, errorCode) => {
+    const owner = `mikoto-failure-${errorCode}`;
+    await makeUser(owner);
+    await prisma.wallet.update({ where: { userId: owner }, data: { availableCredits: 99_993, reservedCredits: 7 } });
+    const channel = await prisma.aiProviderChannel.create({ data: {
+      name: owner, kind: 'MIKOTO', baseUrl: 'https://8.8.8.8', capabilities: ['VIDEO'], apiKeyLast4: 'test',
+      encryptedSecrets: encryptProviderSecrets({ apiKey: 'private-video-key', headers: {} }),
+    } });
+    const route = await prisma.aiModelRoute.create({ data: {
+      provider: 'MIKOTO', channelId: channel.id, upstreamModelId: 'seedance-2.5', enabled: true, adapterKey: 'MIKOTO_VIDEO',
+    } });
+    const input = { ...payload(`mikoto-failed-request-${errorCode}`), userId: owner, model: 'seedance-2.5',
+      provider: 'mikoto' as const, duration: 30, resolution: '720p',
+      inputImages: [], inputVideos: [], inputAudios: [], inputMode: 'REF' as const,
+    };
+    const row = await prisma.aiRequest.create({ data: {
+      userId: owner, clientRequestId: input.clientRequestId, capability: 'VIDEO', logicalModel: input.model,
+      status: 'RESERVED', estimatedCredits: 7, videoDispatch: sealVideoDispatch(input, {
+        input, normalizedInput: input, providerChannelId: channel.id, genericRouteIds: [route.id],
+      }),
+      videoTasks: { create: { outputIndex: 0, routeId: route.id, status: 'QUEUED', nextPollAt: new Date(0) } },
+    } });
+    const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => init?.method === 'POST'
+      ? Response.json({ task_id: 'vid_failed-original-task' })
+      : Response.json({ code: 200, data: { id: 'vid_failed-original-task', status: 'failed', ...(failure ? { error: failure } : {}) } }));
+    vi.stubGlobal('fetch', fetchMock);
+    await next();
+    await forceDue(row.id); await next();
+    await settleVideoRequestIfTerminal(prisma, row.id);
+    const request = await prisma.aiRequest.findUniqueOrThrow({ where: { id: row.id } });
+    expect(request.status).toBe('FAILED');
+    expect(request.chargedCredits.toNumber()).toBe(0);
+    expect(request.failureDiagnostic).toMatchObject({ code: errorCode, stage: 'video_task', resolution: '720p', httpStatus: null });
+    expect(await prisma.walletLedger.count({ where: { requestId: row.id, type: 'RELEASE' } })).toBe(1);
+    expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: owner } })).availableCredits.toNumber()).toBe(100_000);
+    const response = (await lookup(owner, input.clientRequestId)).json();
+    expect(response).toMatchObject({ status: 'failed', errorCode, tasks: [{ errorCode, isTerminal: true }] });
+    expect(JSON.stringify(response) + JSON.stringify(request.failureDiagnostic) + JSON.stringify(logs.mock.calls))
+      .not.toMatch(/private-prompt|private\.test|private-video-key|secret-reason/);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(uploads).not.toHaveBeenCalled();
+  });
 });
