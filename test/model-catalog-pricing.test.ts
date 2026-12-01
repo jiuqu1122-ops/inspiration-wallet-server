@@ -1665,8 +1665,14 @@ describe('billing idempotency', () => {
       model: 'gpt-5.6-sol',
       messages: [{ role: 'user', content: 'hello' }],
     };
-    await expect(executeWalletAgentChat(prisma, input)).resolves.toMatchObject({
+    const result = await executeWalletAgentChat(prisma, input);
+    const settled = transaction.aiRequest.updateMany.mock.calls.find(([call]) => call.data.chargedCredits !== undefined);
+    expect(settled).toBeDefined();
+    expect(result).toMatchObject({
       choices: expect.any(Array),
+      usage: { prompt_tokens: 1, completion_tokens: 1, walletCharge: {
+        requestId: 'request-1', credits: creditDecimal(String(settled![0].data.chargedCredits)).toFixed(6),
+      } },
     });
     await expect(executeWalletAgentChat(prisma, input)).rejects.toMatchObject({
       code: 'duplicate_request',

@@ -1327,7 +1327,7 @@ export async function settleCredits(
   requestId: string,
   settlement?: CreditSettlement,
 ) {
-  await prisma.$transaction(async (transaction) => {
+  return prisma.$transaction(async (transaction) => {
     const where: Prisma.AiRequestWhereInput = { id: requestId, userId, status: { in: ['RESERVED', 'PROCESSING'] },
       ...(settlement?.resultCondition ? { result: settlement.resultCondition } : {}) };
     const request = await transaction.aiRequest.findFirst({ where });
@@ -1429,6 +1429,7 @@ export async function settleCredits(
         },
       });
     }
+    return charged.toFixed(6);
   });
 }
 
@@ -1791,13 +1792,25 @@ export async function executeWalletAgentChat(
       : usage
       ? `Chat Token 结算 · ${billing.model} · 输入 ${usage.normalInputTokens} · 缓存读 ${usage.cachedInputTokens} · 缓存写 ${usage.cacheWriteTokens} · 输出 ${usage.outputTokens}`
       : `Chat 请求结算 · ${billing.model}`;
-    await settleCredits(prisma, input.userId, requestId, {
+    const settledCredits = await settleCredits(prisma, input.userId, requestId, {
       chargedCredits: billing.totalCredits,
       logicalModel: canonicalModelKey,
       billingResult: billing,
       actualRouteId: successfulRouteId,
       description,
     });
+    if (usageContext === 'chat' && result && typeof result === 'object' && !Array.isArray(result)) {
+      const reply = result as Record<string, unknown>;
+      const nested = reply.response as Record<string, unknown> | undefined;
+      const tokens = reply.usage ?? nested?.usage;
+      return {
+        ...reply,
+        usage: {
+          ...(tokens && typeof tokens === 'object' ? tokens : {}),
+          walletCharge: settledCredits === undefined ? null : { requestId, model: billing.model, credits: settledCredits },
+        },
+      };
+    }
     return result;
   } catch (error) {
     await releaseCredits(prisma, input.userId, requestId,
