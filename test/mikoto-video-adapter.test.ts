@@ -52,6 +52,18 @@ describe('Mikoto video group adapter', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
+  it.each([15, 29, 30])('submits all %i Seedance 2.5 reference URLs in order', async count => {
+    const inputImages = Array.from({ length: count }, (_, i) => `https://files.example/${i}.jpg?sign=a%2Fb&expires=1000`);
+    const received = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      received(JSON.parse(String(init?.body)));
+      return Response.json({ task_id: taskId });
+    }));
+    await mikotoVideoAdapter.submit({ ...context, route: { ...route, upstreamModelId: 'seedance-2.5' } },
+      { ...request, inputImages, inputVideos: [], inputAudios: [] }, 0, 'stable-key');
+    expect(received).toHaveBeenCalledWith(expect.objectContaining({ model: 'seedance-2.5', images: inputImages }));
+  });
+
   it('uses the model duration default and keeps explicit audio settings through normalization', () => {
     const normalized = normalizeManagedVideoRequest({ ...request, model: 'configured-seedance', duration: undefined, generateAudio: false },
       'configured-seedance', { supportedDurations: [5], maxReferenceImages: 9,
@@ -84,6 +96,7 @@ describe('Mikoto video group adapter', () => {
     [{ error: 'Unsupported video request field n; prompt=private-words https://private.test/?sign=private-sign' }, 'PROVIDER_INVALID_REQUEST'],
     [{ error: { code: 'content_policy_violation', message: 'private-words' } }, 'PROVIDER_CONTENT_REJECTED'],
     [{ failure_reason: 'insufficient balance private-words' }, 'PROVIDER_QUOTA_EXCEEDED'],
+    [{ message: '参考素材读取超时，请检查链接是否可公网访问，或重新上传后重试 private-words' }, 'VIDEO_REFERENCE_READ_TIMEOUT'],
     [{ message: 'task timed out private-words' }, 'PROVIDER_TIMEOUT'],
     [{ error: { code: 'invalid_api_key', message: 'private-words' } }, 'PROVIDER_AUTH_FAILED'],
     [{}, 'VIDEO_UPSTREAM_FAILED'],
@@ -95,6 +108,15 @@ describe('Mikoto video group adapter', () => {
     expect(diagnostic).toMatchObject({ code, httpStatus: null, resolution: '720p', stage: 'video_task' });
     expect(JSON.stringify(diagnostic)).not.toMatch(/private-words|private-sign|private\.test|upstreamPayload/);
     if (code === 'PROVIDER_INVALID_REQUEST') expect(diagnostic.detail).toBe('The upstream provider rejected a model parameter or output setting.');
+  });
+
+  it('preserves the upstream preparation stage when no cause was confirmed', () => {
+    const error = Object.assign(new Error('Video task failed: failed'), {
+      payload: { input_preparation: { stage: 'submitted', total: 15, ready: 15, failed: 0 }, error: '请求处理发生异常' },
+    });
+    expect(buildFailureDiagnostic(error, { stage: 'video_task' })).toMatchObject({
+      code: 'VIDEO_UPSTREAM_FAILED', detail: '渠道记录全部参考素材已就绪，视频任务随后失败，具体原因未确认。',
+    });
   });
 
   it('classifies an HTTP rejection from its error body without persisting a raw upstream message', async () => {

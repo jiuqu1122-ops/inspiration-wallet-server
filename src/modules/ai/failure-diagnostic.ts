@@ -18,6 +18,7 @@ const KNOWN_MESSAGES: Record<string, string> = {
   REQUEST_CANCELLED: '请求已取消',
   REQUEST_STALE: '任务长时间未完成，已自动释放预留积分',
   VIDEO_UPSTREAM_FAILED: '上游视频任务失败，未提供可识别的具体原因',
+  VIDEO_REFERENCE_READ_TIMEOUT: '视频渠道读取参考素材超时，请检查素材链接在渠道网络中能否完整下载',
   VIDEO_ASSET_EXPIRED: '上游视频文件已过期，当前下载地址不可用',
   GENERATION_FAILED: '请求执行失败，未记录可安全展示的详细原因',
 };
@@ -94,7 +95,10 @@ export type FailureDiagnostic = {
   ark?: ArkFailureDiagnostic;
 };
 
+const REFERENCES_READY_DETAIL = '渠道记录全部参考素材已就绪，视频任务随后失败，具体原因未确认。';
+
 const SAFE_FAILURE_DETAILS = new Set([
+  REFERENCES_READY_DETAIL,
   'The prompt exceeds the upstream image service character limit.',
   'The prompt exceeds the upstream model context limit.',
   'The upstream provider does not recognize the configured model ID.',
@@ -178,6 +182,7 @@ export function buildFailureDiagnostic(
   let httpStatus: number | null = null;
   let causeCode: string | null = null;
   let persistence = false;
+  let referencesReady = false;
   let ark: ArkFailureDiagnostic | undefined;
   const texts: string[] = [];
   const video = context.stage === 'video_submit' || context.stage === 'video_task';
@@ -192,7 +197,12 @@ export function buildFailureDiagnostic(
       if (depth === 0 && context.provider === 'volcengine-ark') ark = arkFailureFromResponse(value.responseValue);
       if (typeof value.message === 'string') texts.push(value.message.slice(0, 2_000));
       if (typeof value.name === 'string') texts.push(value.name.slice(0, 80));
-      if (video) texts.push(...videoFailureTexts(value.payload));
+      if (video) {
+        texts.push(...videoFailureTexts(value.payload));
+        const p = (value.payload as { input_preparation?: Record<string, unknown> } | null)?.input_preparation;
+        if (p?.stage === 'submitted' && typeof p.total === 'number' && Number.isSafeInteger(p.total)
+          && p.total > 0 && p.ready === p.total && p.failed === 0) referencesReady = true;
+      }
       const providerCode = imageProviderFailureCode(value.code);
       if (providerCode) texts.push(providerCode);
       if (typeof value.code === 'string' && SAFE_CAUSE_CODES.has(value.code)) causeCode = value.code;
@@ -224,6 +234,7 @@ export function buildFailureDiagnostic(
   else if (video && /(?:invalid|unsupported|unknown|missing|not supported).{0,60}(?:parameter|field|model|duration|resolution|ratio)|(?:parameter|field|model|duration|resolution|ratio).{0,60}(?:invalid|unsupported|not supported|not found)|(?:不支持|无效|非法|缺少).{0,20}(?:参数|字段|模型|时长|分辨率)|(?:参数|字段|模型|时长|分辨率).{0,20}(?:不支持|无效|非法)/i.test(text)) code = 'PROVIDER_INVALID_REQUEST';
   else if (video && /authentication failed|invalid api.?key|permission denied|(?:密钥|鉴权|认证|分组).{0,20}(?:错误|无效|无权限)/i.test(text)) code = 'PROVIDER_AUTH_FAILED';
   else if (video && /rate.?limit|too many requests|请求限流/i.test(text)) code = 'PROVIDER_RATE_LIMITED';
+  else if (video && /参考(?:素材|图(?:片)?|视频|音频).{0,12}(?:读取|下载|拉取|获取).{0,8}超时|(?:read|fetch|download)\w*.{0,30}reference (?:asset|image|material|media).{0,20}(?:timeout|timed out)|reference (?:asset|image|material|media).{0,24}(?:read|fetch|download)\w*.{0,12}(?:timeout|timed out)/i.test(text)) code = 'VIDEO_REFERENCE_READ_TIMEOUT';
   else if (video && /Video asset expired/i.test(text)) code = 'VIDEO_ASSET_EXPIRED';
   else if (/too large|size is invalid|exceeds? (?:the )?(?:size|byte)|大小超|超出.{0,8}限制/i.test(text)) code = 'IMAGE_SIZE_LIMIT';
   else if (/valid image bytes|empty image bytes|content-length mismatch|no bytes|没有返回图片数据/i.test(text)) code = 'IMAGE_INVALID_CONTENT';
@@ -241,7 +252,7 @@ export function buildFailureDiagnostic(
   const resolution = typeof context.resolution === 'string' && /^(?:\d{1,4}[kp]|\d{1,5}x\d{1,5})$/i.test(context.resolution.trim())
     ? context.resolution.trim() : null;
   return {
-    version: 1, code, message: KNOWN_MESSAGES[code]!, detail: safeFailureDetail(text, code),
+    version: 1, code, message: KNOWN_MESSAGES[code]!, detail: referencesReady && code === 'VIDEO_UPSTREAM_FAILED' ? REFERENCES_READY_DETAIL : safeFailureDetail(text, code),
     stage: persistence ? 'result_persistence' : SAFE_STAGES.has(context.stage) ? context.stage : 'image_generation',
     httpStatus, causeCode, recordedAt: now.toISOString(), resolution, ...(ark ? { ark } : {}),
   };

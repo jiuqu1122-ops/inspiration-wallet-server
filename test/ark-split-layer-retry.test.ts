@@ -3,6 +3,12 @@ import { startLayerMock } from './fixtures/layer-canvas-mock.js';
 import { storageService } from '../src/modules/storage/service.js';
 import { createImageResultFromResponse } from '../src/modules/ai/image-result-store.js';
 
+// The provider and downloads in this suite are in-process fixtures.
+vi.mock('node:dns/promises', async importOriginal => ({
+  ...await importOriginal<typeof import('node:dns/promises')>(),
+  lookup: vi.fn(async () => [{ address: '1.1.1.1', family: 4 }]),
+}));
+
 test('bills the base and fourteen delivered layers once at their submitted price after recovery', async () => {
   const mock = await startLayerMock(0);
   const uploads = vi.spyOn(storageService, 'uploadMedia').mockImplementation(async ({ namespace, filename }) => namespace + '/' + filename)
