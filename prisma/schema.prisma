@@ -318,6 +318,19 @@ model AiTask {
   result      Json?
   error       Json?
   requestId   String
+  protocolVersion Int      @default(1)
+  payloadHash String?
+  attemptId   String?
+  leaseToken  String?
+  lastEventSequence BigInt @default(0)
+  eventBytes BigInt        @default(0)
+  eventFloorSequence BigInt @default(0)
+  archivedAt DateTime?
+  completionCheckpoint Json?
+  cancelRequestedAt DateTime?
+  aiRequestId String?      @unique
+  aiRequest   AiRequest?   @relation(fields: [aiRequestId], references: [id], onDelete: Restrict)
+  events      AiTaskEvent[]
   retryCount  Int          @default(0)
   workerId    String?
   heartbeatAt DateTime?
@@ -331,6 +344,23 @@ model AiTask {
   @@index([status, createdAt])
   @@index([status, heartbeatAt])
   @@index([userId, updatedAt])
+  @@index([userId, status])
+  @@index([status, stage, heartbeatAt])
+  @@index([protocolVersion, archivedAt, completedAt])
+}
+
+/// Durable model transport events. Notifications and SSE sockets are only readers.
+model AiTaskEvent {
+  taskId    String
+  sequence  BigInt
+  attemptId String
+  type      String
+  payload   Json
+  createdAt DateTime @default(now())
+  task      AiTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@id([taskId, sequence])
+  @@index([createdAt])
 }
 
 model EmailVerificationChallenge {
@@ -471,6 +501,7 @@ model AiRequest {
   priceVersion      AiPriceVersion?      @relation(fields: [priceVersionId], references: [id], onDelete: SetNull)
   billingSettlement AiBillingSettlement?
   videoTasks         AiVideoTask[]
+  agentTask          AiTask?
 
   @@unique([userId, clientRequestId])
   @@index([userId, createdAt])

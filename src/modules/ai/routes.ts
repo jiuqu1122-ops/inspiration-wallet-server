@@ -48,6 +48,9 @@ import {
   publicTaskStatus,
   serializeAiTask,
 } from './task-service.js';
+import { parseTaskEventCursor, readTaskEventPage } from './task-events.js';
+import { TaskEventNotifications } from './task-event-notifications.js';
+import { getModelContextCapacity } from './model-context.js';
 
 const chatSchema = z.object({
   clientRequestId: z.string().trim().min(8).max(128),
@@ -198,6 +201,14 @@ function knownError(reply: FastifyReply, error: unknown) {
 }
 
 export const aiRoutes: FastifyPluginAsync = async (app) => {
+  const eventNotifications = new TaskEventNotifications(env.DATABASE_URL);
+  app.addHook('onClose', async () => eventNotifications.close());
+  app.get('/models/context', { preHandler: app.authenticateAccessToken, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
+    const query = z.object({ model: z.string().trim().min(1).max(200).optional() }).strict().safeParse(request.query);
+    if (!query.success) return reply.code(400).send({ error: 'invalid_request', message: '模型容量查询参数无效' });
+    try { return await getModelContextCapacity(app.prisma, query.data.model); }
+    catch (error) { return knownError(reply, error); }
+  });
   app.get(
     '/catalog',
     {
@@ -225,8 +236,10 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
       if (!parsed.success) {
         return reply.code(400).send({ error: 'invalid_request', message: '异步任务请求格式无效' });
       }
-      const { task } = await createAiTask(app.prisma, request.user.sub, parsed.data);
-      return reply.code(202).send({ taskId: task.id, status: publicTaskStatus(task.status) });
+      try {
+        const { task } = await createAiTask(app.prisma, request.user.sub, parsed.data);
+        return reply.code(202).send({ taskId: task.id, status: publicTaskStatus(task.status), protocolVersion: task.protocolVersion });
+      } catch (error) { return knownError(reply, error); }
     },
   );
 
@@ -247,6 +260,75 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
       });
       if (!task) return reply.code(404).send({ error: 'not_found', message: '任务不存在或已过期' });
       return serializeAiTask(task);
+    },
+  );
+
+  app.get(
+    '/tasks/:taskId/events',
+    { preHandler: app.authenticateAccessToken, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const parsed = taskParamsSchema.safeParse(request.params);
+      if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', message: 'Invalid task ID' });
+      const taskId = parsed.data.taskId;
+      const initial = await findUserAiTask(app.prisma, request.user.sub, taskId);
+      if (!initial) return reply.code(404).send({ error: 'not_found', message: '任务不存在或已过期' });
+      if (initial.protocolVersion !== 2) return reply.code(409).send({ error: 'event_stream_unavailable', message: 'Use the task snapshot for protocol v1' });
+      let cursor: bigint;
+      try { cursor = parseTaskEventCursor(taskId, request.headers['last-event-id']); }
+      catch { return reply.code(400).send({ error: 'invalid_event_cursor', message: 'Invalid event cursor for this task' }); }
+      if (initial.archivedAt || cursor < initial.eventFloorSequence) return reply.code(410).send({
+        error: 'event_cursor_expired', message: 'Task event retention window has expired', endpointRef: `/v1/ai/tasks/${taskId}`,
+      });
+      if (cursor > initial.lastEventSequence) return reply.code(409).send({ error: 'event_cursor_ahead', message: 'Cursor is ahead of the durable event log' });
+      let subscription;
+      try { subscription = eventNotifications.subscribe(taskId); }
+      catch { return reply.code(503).send({ error: 'event_stream_busy', message: 'Reconnect with the same cursor shortly' }); }
+      reply.hijack();
+      for (const [key, value] of Object.entries(reply.getHeaders())) if (value !== undefined) reply.raw.setHeader(key, value);
+      reply.raw.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'private, no-store, no-transform', 'x-accel-buffering': 'no' });
+      let closed = false;
+      const onClose = () => { closed = true; subscription.close(); };
+      reply.raw.once('close', onClose);
+      const started = Date.now();
+      let heartbeatAt = 0;
+      const write = async (value: string) => {
+        if (closed || reply.raw.destroyed) return;
+        if (reply.raw.write(value)) return;
+        await new Promise<void>(resolve => {
+          const finish = () => { clearTimeout(timer); reply.raw.off('drain', finish); reply.raw.off('close', finish); resolve(); };
+          const timer = setTimeout(() => { closed = true; reply.raw.destroy(); finish(); }, 10_000);
+          reply.raw.once('drain', finish);
+          reply.raw.once('close', finish);
+        });
+      };
+      try {
+        // Periodically finish the subscription; reconnecting never cancels or resubmits model work.
+        while (!closed && Date.now() - started < 60_000) {
+          const events = await readTaskEventPage(app.prisma, taskId, cursor);
+          for (const event of events) {
+            await write(`id: ${taskId}:${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+            cursor = BigInt(event.sequence);
+            if (closed) break;
+          }
+          if (closed) break;
+          if (events.length >= 128) continue;
+          const current = await findUserAiTask(app.prisma, request.user.sub, taskId);
+          if (!current || current.archivedAt || (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && cursor >= current.lastEventSequence)) break;
+          if (Date.now() - heartbeatAt > 15_000) {
+            await write(': heartbeat\n\n');
+            heartbeatAt = Date.now();
+          }
+          await subscription.wait();
+        }
+      } catch (error) {
+        // The durable cursor remains valid after transient DB/socket errors.
+        request.log.warn({ err: error, taskId }, 'Task event subscription closed');
+      } finally {
+        reply.raw.off('close', onClose);
+        subscription.close();
+        if (!reply.raw.destroyed) reply.raw.end();
+      }
     },
   );
 

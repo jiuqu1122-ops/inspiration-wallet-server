@@ -9,20 +9,26 @@ const layerTaskKeys = { split: 'CANVAS_LAYER_SPLIT', edit: 'CANVAS_LAYER_EDIT' }
 export const layerCreditsSchema = z.string().trim().regex(/^\d{1,8}(?:\.\d{1,6})?$/);
 const layerRouteFields = {
   enabled: z.boolean(),
-  endpoint: z.string().trim().max(240).regex(/^\/(?!\/)[a-zA-Z0-9/_%.~-]+$/)
+  endpoint: z.string().trim().max(240).regex(/^\/(?!\/)[a-zA-Z0-9/_%.~:-]+$/)
     .refine(value => !value.includes('%') && !value.split('/').some(part => part === '..' || part === '.')),
-  adapter: z.enum(['canvas-json', 'pixel-json', 'images-api-edit', 'volcengine-ark']),
-  maxMegapixels: z.number().int().min(1).max(64),
+  adapter: z.enum(['canvas-json', 'pixel-json', 'images-api-edit', 'volcengine-ark', 'gemini-native']),
+  imageSize: z.enum(['1K', '2K', '4K', '8K']).optional(),
+  maxMegapixels: z.number().int().min(1).max(512),
   maxLayers: z.number().int().min(1).max(64),
 };
 export const layerRouteSchema = z.union([
   z.strictObject({ ...layerRouteFields, creditsPerRequest: layerCreditsSchema }),
   z.strictObject({ ...layerRouteFields, creditsPerOutputImage: layerCreditsSchema }),
   z.strictObject({ ...layerRouteFields, baseCredits: layerCreditsSchema, perMegapixelCredits: layerCreditsSchema })
-    .transform(({ baseCredits, enabled, endpoint, adapter, maxMegapixels, maxLayers }) =>
-      ({ enabled, endpoint, adapter, maxMegapixels, maxLayers, creditsPerRequest: baseCredits })),
-]);
+    .transform(({ baseCredits, enabled, endpoint, adapter, maxMegapixels, maxLayers, imageSize }) =>
+      ({ enabled, endpoint, adapter, maxMegapixels, maxLayers, ...(imageSize && { imageSize }), creditsPerRequest: baseCredits })),
+]).refine(value => value.adapter === 'gemini-native' || value.maxMegapixels <= 64,
+  '非 Gemini Native 适配器的输出总像素上限为 64 百万');
 export type LayerRoute = z.infer<typeof layerRouteSchema>;
+export function layerRouteMatchesModel(config: LayerRoute, upstreamModel: string) {
+  return config.adapter !== 'gemini-native'
+    || config.endpoint === `/v1beta/models/${encodeURIComponent(upstreamModel)}:generateContent`;
+}
 export const jsonRecord = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export function layerRouteConfig(metadata: unknown, mode: LayerMode) {
@@ -82,7 +88,7 @@ async function findLayerCandidates(
   });
   const candidates = routes.flatMap(route => {
     const config = layerRouteConfig(route.metadata, mode);
-    return config?.enabled && route.channel && route.canonicalModel
+    return config?.enabled && layerRouteMatchesModel(config, route.upstreamModelId) && route.channel && route.canonicalModel
       && (mode !== 'split' || config.adapter !== 'images-api-edit')
       ? [{ route, provider: route.channel, model: route.canonicalModel, config,
         quote: layerQuote(config, route.upstreamModelId, route.canonicalModel.canonicalModelKey) }] : [];
@@ -174,6 +180,9 @@ export async function updateLayerRoute(
     });
     if (!route) throw new Error('Image model route not found');
     if (!route.channelId) throw new Error('Select a route with an AI provider channel');
+    if (config && !layerRouteMatchesModel(config, route.upstreamModelId)) {
+      throw new Error('Gemini Native 请求路径必须与所选渠道的上游模型完全一致');
+    }
     const metadata = jsonRecord(route.metadata);
     const canvasLayers = { ...jsonRecord(metadata.canvasLayers) };
     if (config) canvasLayers[mode] = config;

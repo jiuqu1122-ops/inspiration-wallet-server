@@ -1,23 +1,20 @@
 import { hostname } from 'node:os';
 import { writeFile } from 'node:fs/promises';
-import { AiTaskStatus, AiTaskType, PrismaClient, type AiTask } from '@prisma/client';
+import { AiTaskStatus, PrismaClient, type AiTask } from '@prisma/client';
 import { env } from './config/env.js';
 import {
-  executeWalletInspirationAnalysis,
-  executeWalletAgentChat,
-  releaseRequestCreditsForClientRequest,
   type AgentExecutionProgress,
 } from './modules/ai/service.js';
-import { agentTaskPayloadSchema, inspirationTaskPayloadSchema } from './modules/ai/task-schema.js';
+import { runClaimedModelTask } from './modules/ai/model-task-runner.js';
 import {
   claimNextAiTask,
   cleanupCompletedAiTasks,
-  completeAiTask,
   failAiTask,
   heartbeatAiTask,
   markStaleAiTaskFailed,
 } from './modules/ai/task-service.js';
 import { recoverStaleAiRequests } from './modules/ai/request-recovery.js';
+import { appendRunningTaskEvents, type PendingTaskEvent } from './modules/ai/task-events.js';
 import { recoverNextArkCanvasLayerOutput } from './modules/ai/layer-canvas-service.js';
 import { claimVideoTask, processVideoTask, recoverVideoSettlement } from './modules/ai/video-worker.js';
 
@@ -63,7 +60,6 @@ async function recoverStaleTasks() {
     const result = await markStaleAiTaskFailed(prisma, task.id, staleBefore);
     if (result.count !== 1) continue;
     recovered += 1;
-    await releaseRequestCreditsForClientRequest(prisma, task.userId, task.requestId);
   }
   if (recovered > 0) log('stale_tasks_failed', { count: recovered });
 }
@@ -94,19 +90,55 @@ async function executeTask(task: AiTask) {
     queueDurationMs: Math.max(0, started - task.createdAt.getTime()),
   });
   const controller = new AbortController();
+  const identity = { taskId: task.id, workerId, attemptId: task.attemptId!, leaseToken: task.leaseToken! };
+  let bufferedEvents: PendingTaskEvent[] = [];
+  let bufferedBytes = 0;
+  let failedEvents: PendingTaskEvent[] = [];
+  let eventTimer: ReturnType<typeof setTimeout> | undefined;
+  let eventWrites = Promise.resolve();
+  const flushEvents = async () => {
+    if (eventTimer) clearTimeout(eventTimer);
+    eventTimer = undefined;
+    const batch = bufferedEvents;
+    bufferedEvents = [];
+    bufferedBytes = 0;
+    if (batch.length) eventWrites = eventWrites.then(async () => {
+      try { await appendRunningTaskEvents(prisma, identity, batch); }
+      catch (error) { failedEvents.push(...batch); throw error; }
+    }, (error: unknown) => { failedEvents.push(...batch); throw error; });
+    await eventWrites;
+  };
+  const pendingCheckpointEvents = async () => {
+    if (eventTimer) clearTimeout(eventTimer);
+    eventTimer = undefined;
+    await eventWrites.catch(() => undefined);
+    const pending = [...failedEvents, ...bufferedEvents];
+    failedEvents = []; bufferedEvents = []; bufferedBytes = 0; eventWrites = Promise.resolve();
+    return pending;
+  };
+  const queueEvents = async (events: PendingTaskEvent[]) => {
+    if (task.protocolVersion !== 2) return;
+    if (controller.signal.aborted) throw controller.signal.reason;
+    bufferedEvents.push(...events);
+    bufferedBytes += JSON.stringify(events).length;
+    if (bufferedEvents.length >= 128 || bufferedBytes >= 16_384) await flushEvents();
+    else if (!eventTimer) eventTimer = setTimeout(() => {
+      void flushEvents().catch(error => controller.abort(error));
+    }, 100);
+  };
   let heartbeatBusy = false;
   const heartbeat = setInterval(() => {
     if (heartbeatBusy) return;
     heartbeatBusy = true;
     void prisma.aiTask.findUnique({
       where: { id: task.id },
-      select: { status: true, workerId: true },
+      select: { status: true, workerId: true, leaseToken: true },
     }).then((current) => {
-      if (!current || current.status !== AiTaskStatus.RUNNING || current.workerId !== workerId) {
+      if (!current || current.status !== AiTaskStatus.RUNNING || current.workerId !== workerId || current.leaseToken !== identity.leaseToken) {
         controller.abort(new Error('Task cancelled or ownership lost'));
         return;
       }
-      return heartbeatAiTask(prisma, task.id, workerId);
+      return heartbeatAiTask(prisma, task.id, workerId, undefined, undefined, undefined, identity.leaseToken);
     }).catch(error => {
       log('task_heartbeat_failed', { ...taskLogFields(task), errorCode: 'HEARTBEAT_FAILED' });
       console.error(error);
@@ -130,8 +162,14 @@ async function executeTask(task: AiTask) {
       progress.progress,
       progress.stage,
       progress.attempt !== undefined ? Math.max(0, progress.attempt - 1) : undefined,
+      identity.leaseToken,
     );
-    if (update.count !== 1) controller.abort(new Error('Task cancelled or ownership lost'));
+    if (update.count !== 1) {
+      controller.abort(new Error('Task cancelled or ownership lost'));
+      throw controller.signal.reason;
+    }
+    await queueEvents([{ type: 'task.status', payload: { stage: progress.stage, progress: progress.progress,
+      ...(progress.attempt !== undefined ? { attempt: progress.attempt } : {}) } }]);
     log('task_progress', {
       ...taskLogFields(task),
       stage: progress.stage,
@@ -146,38 +184,19 @@ async function executeTask(task: AiTask) {
   };
 
   try {
-    await onProgress({ stage: 'preparing', progress: 5 });
-    let result: unknown;
-    if (task.type === AiTaskType.AGENT_CHAT) {
-      const payload = agentTaskPayloadSchema.parse(task.payload);
-      result = await executeWalletAgentChat(prisma, {
-        userId: task.userId,
-        clientRequestId: task.requestId,
-        ...payload,
-      }, { signal: controller.signal, onProgress });
-    } else {
-      const payload = inspirationTaskPayloadSchema.parse(task.payload);
-      result = await executeWalletInspirationAnalysis(
-        prisma,
-        {
-          userId: task.userId,
-          clientRequestId: task.requestId,
-          ...payload,
-        },
-        { signal: controller.signal, onProgress },
-      );
-    }
-    const completed = await completeAiTask(prisma, task.id, workerId, result);
-    if (completed.count === 1) {
-      log('task_succeeded', { ...taskLogFields(task), stage: 'completed', durationMs: Date.now() - started });
-    }
+    if (task.completionCheckpoint === null) await onProgress({ stage: 'preparing', progress: 5 });
+    const status = await runClaimedModelTask(prisma, task, identity, {
+      signal: controller.signal, onProgress, onModelEvents: queueEvents, beforeFinalize: flushEvents, pendingCheckpointEvents,
+    });
+    log(`task_${status}`, { ...taskLogFields(task), stage: status, durationMs: Date.now() - started });
   } catch (error) {
-    await releaseRequestCreditsForClientRequest(prisma, task.userId, task.requestId);
-    const failed = await failAiTask(prisma, task.id, workerId, error);
+    // Drain already observed model events before the terminal failure event.
+    await flushEvents().catch(() => undefined);
+    const failed = await failAiTask(prisma, task.id, workerId, error, identity.leaseToken);
     if (failed.count === 1) {
-      log('task_failed', {
+      log('task_execution_interrupted', {
         ...taskLogFields(task),
-        stage: 'failed',
+        stage: 'interrupted',
         durationMs: Date.now() - started,
         errorCode: error && typeof error === 'object' && 'code' in error ? String(error.code) : 'TASK_FAILED',
       });
@@ -185,6 +204,7 @@ async function executeTask(task: AiTask) {
   } finally {
     clearInterval(heartbeat);
     clearTimeout(timeout);
+    if (eventTimer) clearTimeout(eventTimer);
   }
 }
 

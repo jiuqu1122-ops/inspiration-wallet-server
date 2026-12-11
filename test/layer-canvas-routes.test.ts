@@ -19,6 +19,45 @@ const mockLayerUploads = () => vi.spyOn(storageService, 'uploadMedia')
   .mockImplementation(async ({ namespace, filename }) => namespace + '/' + filename);
 afterAll(async () => { await mock?.close(); });
 
+test('routes native Banana-style layer splitting through the selected model and charges once', async () => {
+  const route = '/v1/admin/ai-models/local-layer-model/layer-routes/mock-a/split';
+  const native = { enabled: true, endpoint: '/v1beta/models/mock-a-model:generateContent', adapter: 'gemini-native',
+    imageSize: '8K', creditsPerRequest: '0', maxMegapixels: 2, maxLayers: 3 };
+  const save = (config: object) => mock.app.inject({ method: 'PUT', url: route, payload: { config } });
+  expect((await save({ ...native, endpoint: '/v1beta/models/another-model:generateContent' })).statusCode).toBe(400);
+  expect((await save(native)).statusCode).toBe(200);
+  try {
+    const count = mock.upstreamCalls().length;
+    const post = () => mock.app.inject({ method: 'POST', url: '/v1/ai/canvas-layers', payload: {
+      operation: 'split', image: mock.paths.poster, prompt: '', clientRequestId: 'banana-native-route-001', expectedCredits: '0',
+    } });
+    const result = (await post()).json();
+    expect(result).toMatchObject({ status: 'success', chargedCredits: '0.000000',
+      result: { operation: 'split', width: 320, height: 400, layers: [{ x: 0, y: 0, transparent: true }] } });
+    expect(mock.upstreamCalls().at(-1)).toMatchObject({ url: 'https://1.1.1.1/v1beta/models/mock-a-model:generateContent',
+      body: { generationConfig: { imageConfig: { imageSize: '8K', background: 'AUTO' } } } });
+    expect((await post()).json()).toEqual(result);
+    expect(mock.upstreamCalls()).toHaveLength(count + 1);
+    for (const [prompt, cap] of [['native-oversized-body-fixture', '64 MiB'], ['native-oversized-inline-fixture', '40 MiB']]) {
+      const payload = { operation: 'split', image: mock.paths.poster, prompt, clientRequestId: prompt + '-001', expectedCredits: '0' };
+      const before = (await mock.app.inject('/fixture/receipt')).json();
+      const receipt = (await mock.app.inject({ method: 'POST', url: '/v1/ai/canvas-layers', payload })).json();
+      expect(receipt).toMatchObject({ status: 'failed', chargedCredits: '0.000000' });
+      expect(receipt.message).toContain(cap);
+      expect(receipt.message).toContain('预留积分已释放');
+      expect(mock.failureDiagnostic(payload.clientRequestId)).toMatchObject({ code: 'IMAGE_SIZE_LIMIT' });
+      const after = (await mock.app.inject('/fixture/receipt')).json();
+      expect(after.reservations).toBe('0');
+      expect(after.balance).toBe(before.balance);
+      const calls = mock.upstreamCalls().length;
+      expect((await mock.app.inject({ method: 'POST', url: '/v1/ai/canvas-layers', payload })).json()).toEqual(receipt);
+      expect(mock.upstreamCalls()).toHaveLength(calls);
+    }
+  } finally {
+    await save({ enabled: true, endpoint: '/split', adapter: 'canvas-json', creditsPerRequest: '12', maxMegapixels: 2, maxLayers: 32 });
+  }
+}, 15_000);
+
 test('deduplicates an in-flight split and charges its fixed price across all layers', async () => {
   expect((await mock.app.inject('/v1/ai/catalog')).json().canvasLayers).toMatchObject({
     split: [{ creditsPerRequest: '12.000000' }], edit: [{ creditsPerRequest: '8.000000' }],

@@ -119,7 +119,7 @@ describe('Agent provider fallback policy', () => {
     expect(isAgentProviderRetryStatus(504)).toBe(false);
     expect(isAgentProviderRetryStatus(524)).toBe(false);
     expect(isAgentProviderRetryStatus(503)).toBe(true);
-    expect(isAgentProviderRetryStatus(429)).toBe(false);
+    expect(isAgentProviderRetryStatus(429)).toBe(true);
     expect(isAgentProviderRetryStatus(400)).toBe(false);
     expect(isAgentProviderRetryStatus(401)).toBe(false);
   });
@@ -137,6 +137,13 @@ describe('Agent provider fallback policy', () => {
       expect(canTryAlternativeAgentModel(error)).toBe(false);
       expect(canFallbackToNextAgentProvider(error)).toBe(false);
     }
+  });
+
+  it('retries only confirmed before-connect transport failures', () => {
+    expect(canRetrySingleAgentProvider(new TypeError('fetch failed', { cause: Object.assign(new Error(), { code: 'EAI_AGAIN' }) }))).toBe(true);
+    expect(canRetrySingleAgentProvider(Object.assign(new Error(), { code: 'ECONNREFUSED' }))).toBe(true);
+    expect(canRetrySingleAgentProvider(new TypeError('unconfirmed transport'))).toBe(false);
+    expect(canRetrySingleAgentProvider(Object.assign(new Error(), { code: 'ECONNRESET' }))).toBe(false);
   });
 
   it('does not switch models after the user explicitly selected one', () => {
@@ -234,6 +241,38 @@ describe('Agent provider fallback policy', () => {
     });
   });
 
+  it('emits real deltas before completion and preserves stable tool slots across drifting indices', () => {
+    const parser = new AgentCompletionSseParser();
+    parser.push('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: 'think', content: '你' } }] }) + '\n\n');
+    const early = parser.drainEvents();
+    expect(early.filter(event => event.type === 'text.delta').map(event => event.payload.text)).toEqual(['你', 'think']);
+    expect(early.some(event => event.type === 'model.finish')).toBe(false);
+    const events = [];
+    for (const call of [
+      { index: 0, id: 'tool-a', function: { name: 'inspect', arguments: '{"a":' } },
+      { index: 1, id: 'tool-b', function: { name: 'read', arguments: '{"b":' } },
+      { index: 9, id: 'tool-a', function: { arguments: 'true}' } },
+      { index: 1, function: { arguments: 'false}' } },
+    ]) {
+      parser.push('data: ' + JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [call] } }] }) + '\n\n');
+      events.push(...parser.drainEvents());
+    }
+    parser.push('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 4, completion_tokens: 3 } }) + '\n\ndata: [DONE]\n\n');
+    parser.finish();
+    events.push(...parser.drainEvents());
+    const tools = events.filter(event => event.type === 'tool_call.delta');
+    expect(tools.map(event => event.payload.blockIndex)).toEqual([2, 3, 2, 3]);
+    expect(tools.map(event => event.payload.argumentsDelta)).toEqual(['{"a":', '{"b":', 'true}', 'false}']);
+    expect(events.filter(event => event.type === 'model.finish')).toHaveLength(1);
+    expect(events.filter(event => event.type === 'block.end')).toHaveLength(4);
+  });
+
+  it('never treats a trailing SSE business error as a successful partial completion', () => {
+    const parser = new AgentCompletionSseParser();
+    parser.push('data: ' + JSON.stringify({ choices: [{ delta: { content: 'partial' }, finish_reason: 'stop' }] }) + '\n\n');
+    expect(() => parser.push('data: ' + JSON.stringify({ error: { message: 'accepted stream failed' } }) + '\n\n')).toThrow('after upstream acceptance');
+  });
+
   it('aggregates streamed tool call fragments', () => {
     const result = parseAgentCompletionResponseText([
       'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"create_","arguments":"{\\"name\\":"}}]},"finish_reason":null}]}',
@@ -266,6 +305,135 @@ describe('Agent provider fallback policy', () => {
     expect(parser.finish()).toMatchObject({
       choices: [{ message: { content: 'hello world' }, finish_reason: 'stop' }],
     });
+  });
+
+  it('preserves structured object tool arguments in the final receipt and projected deltas', () => {
+    const parser = new AgentCompletionSseParser();
+    const args = { command: 'Write-Output "local fixture"', description: 'Check the generated HTML without changing it' };
+    parser.push('data: ' + JSON.stringify({ choices: [{ index: 0, delta: {
+      tool_calls: [{ index: 0, id: 'object-call', function: { name: 'run_command', arguments: args } }],
+    }, finish_reason: 'tool_calls' }], usage: { completion_tokens: 154 } }) + '\n\ndata: [DONE]\n\n');
+    expect(parser.finish()).toMatchObject({ choices: [{ message: { tool_calls: [{
+      id: 'object-call', function: { name: 'run_command', arguments: JSON.stringify(args) },
+    }] }, finish_reason: 'tool_calls' }], usage: { completion_tokens: 154 } });
+    expect(parser.drainEvents().filter(event => event.type === 'tool_call.delta')
+      .map(event => event.payload.argumentsDelta).join('')).toBe(JSON.stringify(args));
+  });
+
+  it('does not concatenate repeated object snapshots or their identical string echoes', () => {
+    const parser = new AgentCompletionSseParser();
+    const args = { command: 'Write-Output "fixture"', description: 'Read-only check' };
+    const push = (argumentsValue: unknown) => parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+      tool_calls: [{ index: 0, id: 'snapshot-call', function: { name: 'run_command', arguments: argumentsValue } }],
+    } }] }) + '\n\n');
+    push(args);
+    push(args);
+    push('');
+    push(JSON.stringify(args));
+    parser.push('data: [DONE]\n\n');
+    expect(parser.finish()).toMatchObject({ choices: [{ message: { tool_calls: [{
+      function: { name: 'run_command', arguments: JSON.stringify(args) },
+    }] } }] });
+    expect(parser.drainEvents().filter(event => event.type === 'tool_call.delta')
+      .map(event => event.payload.argumentsDelta).join('')).toBe(JSON.stringify(args));
+  });
+
+  it('allows a structured snapshot to finish the exact argument prefix already projected', () => {
+    const parser = new AgentCompletionSseParser();
+    const args = { command: 'Write-Output "fixture"', description: 'Read-only check' };
+    for (const argumentsValue of ['{"command":', args]) {
+      parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+        tool_calls: [{ index: 0, id: 'prefix-call', function: { name: 'run_command', arguments: argumentsValue } }],
+      } }] }) + '\n\n');
+    }
+    parser.push('data: [DONE]\n\n');
+    expect(parser.finish()).toMatchObject({ choices: [{ message: { tool_calls: [{
+      function: { arguments: JSON.stringify(args) },
+    }] } }] });
+    expect(parser.drainEvents().filter(event => event.type === 'tool_call.delta')
+      .map(event => event.payload.argumentsDelta)).toEqual(['{"command":', JSON.stringify(args).slice(11)]);
+  });
+
+  it.each(['different text fragment', { command: 'different command' }])(
+    'rejects conflicting data after a complete structured argument snapshot: %j', (continuation) => {
+      const parser = new AgentCompletionSseParser();
+      const push = (args: unknown) => parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+        tool_calls: [{ index: 0, id: 'conflict-call', function: { name: 'run_command', arguments: args } }],
+      } }] }) + '\n\n');
+      push({ command: 'Write-Output "fixture"' });
+      expect(() => push(continuation)).toThrow('structured tool arguments');
+    },
+  );
+
+  it('rejects a structured snapshot which changes an already projected argument prefix', () => {
+    const parser = new AgentCompletionSseParser();
+    const push = (args: unknown) => parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+      tool_calls: [{ index: 0, id: 'changed-prefix', function: { name: 'run_command', arguments: args } }],
+    } }] }) + '\n\n');
+    push('{"command":"first');
+    expect(() => push({ command: 'second' })).toThrow('structured tool arguments');
+  });
+
+  it.each([undefined, null, [], ['not', 'an', 'object'], 42, true])(
+    'does not manufacture object arguments for an unsupported wire value: %j', (args) => {
+      const parser = new AgentCompletionSseParser();
+      parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+        tool_calls: [{ index: 0, id: 'invalid-value', function: { name: 'run_command', arguments: args } }],
+      }, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n');
+      expect(parser.finish()).toMatchObject({ choices: [{ message: { tool_calls: [{
+        function: { arguments: '' },
+      }] } }] });
+    },
+  );
+
+  it('keeps explicitly empty object arguments distinct from missing or invalid values', () => {
+    const parser = new AgentCompletionSseParser();
+    parser.push('data: ' + JSON.stringify({ choices: [{ delta: {
+      tool_calls: [{ index: 0, id: 'empty-object', function: { name: 'load_workspace_dependencies', arguments: {} } }],
+    }, finish_reason: 'tool_calls' }] }) + '\n\ndata: [DONE]\n\n');
+    expect(parser.finish()).toMatchObject({ choices: [{ message: { tool_calls: [{
+      function: { arguments: '{}' },
+    }] } }] });
+  });
+
+  it('normalizes structured JSON reply arguments before projection without changing other provider fields', () => {
+    const accumulator = new AgentCompletionResponseAccumulator('application/json');
+    const args = { file_path: 'fixture.html', content: '<svg></svg>', options: { z: 2, a: 1 }, values: [null, 3] };
+    const response = { id: 'json-object', model: 'fixture', extra: { untouched: true }, choices: [{
+      index: 0, message: { role: 'assistant', content: '', annotations: ['preserve'], tool_calls: [{
+        id: 'write-call', type: 'function', function: { name: 'write', arguments: args },
+      }] }, finish_reason: 'tool_calls',
+    }] };
+    accumulator.push(JSON.stringify(response));
+    expect(accumulator.finish()).toEqual({ ...response, choices: [{ ...response.choices[0], message: {
+      ...response.choices[0]!.message, tool_calls: [{ id: 'write-call', type: 'function',
+        function: { name: 'write', arguments: JSON.stringify(args) } }],
+    } }] });
+    expect(accumulator.drainEvents().filter(event => event.type === 'tool_call.delta')
+      .map(event => event.payload.argumentsDelta).join('')).toBe(JSON.stringify(args));
+    expect(response.choices[0]!.message.tool_calls[0]!.function.arguments).toEqual(args);
+  });
+
+  it('counts distinct tool IDs across drifting, omitted and interleaved stream indices', () => {
+    const parser = new AgentCompletionSseParser();
+    const push = (index: number | undefined, id: string | undefined, args: string, name?: string) => {
+      const tool = { index, id, function: { name, arguments: args } };
+      parser.push('data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: [tool] } }] }) + '\n\n');
+    };
+    push(0, 'other', '{"other":', 'inspect');
+    push(1, 'sample', '{"sample":"', 'inspect');
+    for (let index = 2; index < 90; index += 1) push(index, 'sample', 'x');
+    push(89, undefined, 'y');
+    push(undefined, 'other', 'true}');
+    push(undefined, 'sample', '"}');
+    for (let i = 2; i < 259; i += 1) push(i, 'independent-' + i, '{}', 'inspect');
+    parser.push('data: [DONE]\n\n');
+    const result = parser.finish() as { choices: { message: { tool_calls: { id: string; function: { arguments: string } }[] } }[] };
+    const calls = result.choices[0].message.tool_calls;
+    expect(calls).toHaveLength(259);
+    expect(calls[0]).toMatchObject({ id: 'other', function: { arguments: '{"other":true}' } });
+    expect(calls[1]).toMatchObject({ id: 'sample', function: { arguments: JSON.stringify({ sample: 'x'.repeat(88) + 'y' }) } });
+    expect(new Set(calls.map(call => call.id)).size).toBe(calls.length);
   });
 
   it('parses multiple SSE events delivered in one network chunk', () => {

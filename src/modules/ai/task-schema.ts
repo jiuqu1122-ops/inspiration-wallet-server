@@ -30,11 +30,13 @@ export const inspirationTaskPayloadSchema = z.object({
 export const createAiTaskSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('agent_chat'),
+    protocolVersion: z.union([z.literal(1), z.literal(2)]).optional(),
     requestId: z.string().trim().min(8).max(128),
     payload: agentTaskPayloadSchema,
   }).strict(),
   z.object({
     type: z.literal('inspiration_analysis'),
+    protocolVersion: z.union([z.literal(1), z.literal(2)]).optional(),
     requestId: z.string().trim().min(8).max(128),
     payload: inspirationTaskPayloadSchema,
   }).strict(),

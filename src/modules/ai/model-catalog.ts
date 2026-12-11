@@ -48,6 +48,8 @@ export function safeCanonicalModelKey(value: string, modality: AiModality) {
 }
 
 const IMAGE_ALIAS_MAP: Record<string, string> = {
+  nanobanana3: 'nano-banana-3',
+  gemininanobanana3: 'nano-banana-3',
   nanobananapro: 'nano-banana-pro',
   nanobananaprofast: 'nano-banana-pro-fast',
   xaisnanopro2k: 'nano-banana-pro',
@@ -144,6 +146,7 @@ export function canonicalDisplayName(key: string, fallback?: string) {
     'gpt-6-astra': 'GPT-6 Astra',
     'nano-banana-pro': 'Nano Banana Pro',
     'nano-banana-2': 'Nano Banana 2',
+    'nano-banana-3': 'Nano Banana 3',
     'nano-banana-pro-fast': 'Nano Banana Pro Fast',
     'nano-banana-2-fast': 'Nano Banana 2 Fast',
     image2: 'GPT Image 2',
@@ -242,7 +245,7 @@ export function defaultModelCapabilities(key: string, modality: AiModality): Pri
     const gptImage2 = isGptImage2CatalogIdentity(key);
     const supportsOneK = key === 'nano-banana-pro' || gptImage2;
     return {
-      supportedResolutions: supportsOneK ? ['1k', '2k', '4k'] : ['2k', '4k'],
+        supportedResolutions: key === 'nano-banana-3' ? ['1k', '2k'] : supportsOneK ? ['1k', '2k', '4k'] : ['2k', '4k'],
       supportedAspectRatios: ['1:1', '3:4', '4:3', '9:16', '16:9'],
       ...(gptImage2 ? {
         supportedAspectRatiosByResolution: GPT_IMAGE_2_ASPECT_RATIO_OPTIONS_BY_RESOLUTION,
@@ -489,6 +492,11 @@ export function normalizePublicModelCapabilities(value: unknown) {
     }
     return undefined;
   };
+  const capacityValue = (...keys: string[]) => {
+    const values = keys.map(key => source[key]).filter((value): value is number => typeof value === 'number'
+      && Number.isSafeInteger(value) && value > 0 && value <= 1_000_000_000);
+    return values.length ? Math.min(...values) : undefined;
+  };
   const booleanValue = (...keys: string[]) => {
     for (const key of keys) {
       if (typeof source[key] === 'boolean') return source[key];
@@ -513,6 +521,8 @@ export function normalizePublicModelCapabilities(value: unknown) {
     return undefined;
   };
   return Object.fromEntries(Object.entries({
+    contextWindowTokens: capacityValue('contextWindowTokens', 'maxContextTokens'),
+    maxOutputTokens: capacityValue('maxOutputTokens'),
     supportedQualities: stringArray('supportedQualities'),
     qualityParameter: typeof source.qualityParameter === 'string' ? source.qualityParameter : Array.isArray(source.supportedQualities) ? 'quality' : undefined,
     outputMode: typeof source.outputMode === 'string' ? source.outputMode : undefined,

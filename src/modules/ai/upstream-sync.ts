@@ -162,6 +162,16 @@ function refreshedRouteMetadata(current: unknown, discovered: Prisma.InputJsonVa
   } as Prisma.InputJsonValue;
 }
 
+/** Keep explicit discovery limits, including Gemini/OpenAI-compatible metadata, out of pricing. */
+export function upstreamContextMetadata(record: Record<string, unknown>) {
+  const keys = ['contextWindowTokens', 'maxContextTokens', 'context_window_tokens', 'max_context_tokens', 'contextWindow', 'context_window', 'context_length',
+    'inputTokenLimit', 'input_token_limit', 'maxOutputTokens', 'max_output_tokens', 'outputTokenLimit', 'output_token_limit'];
+  const explicit = Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]]));
+  if (!Object.keys(explicit).length) return jsonValue(record.context);
+  const context = objectValue(record.context);
+  return jsonValue({ ...(context ?? (record.context !== undefined ? { contextWindowTokens: record.context } : {})), ...explicit });
+}
+
 function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: string): NormalizedUpstreamModel | null {
   const upstreamModelId = modelId(item);
   if (!upstreamModelId) return null;
@@ -177,7 +187,7 @@ function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: str
     modality,
     availability,
     capabilities: jsonValue(record.capabilities),
-    context: jsonValue(record.context ?? record.context_window ?? record.contextWindow),
+    context: upstreamContextMetadata(record),
     resolution: jsonValue(record.resolution ?? record.resolutions),
     duration: jsonValue(record.duration ?? record.durations),
     cost: jsonValue(record.cost ?? record.pricing ?? record.price),

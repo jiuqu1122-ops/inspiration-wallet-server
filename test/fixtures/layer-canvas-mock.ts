@@ -157,6 +157,26 @@ export async function startLayerMock(port = 4137) {
       arkClientRequestId: new Headers(init?.headers).get('x-client-request-id') });
     await new Promise(resolve => setTimeout(resolve, 1200));
     const pixel = route.id === 'mock-b';
+    if (target.pathname === '/v1beta/models/mock-a-model:generateContent') {
+      if (new Headers(init?.headers).get('x-goog-api-key') !== 'fixture-only') {
+        return Response.json({ error: 'missing fixture native credential' }, { status: 401 });
+      }
+      const prompt = JSON.stringify(body.contents);
+      if (prompt.includes('native-oversized-body-fixture')) {
+        return Response.json({}, { headers: { 'content-length': String(64 * 1024 ** 2 + 1) } });
+      }
+      if (prompt.includes('native-oversized-inline-fixture')) {
+        const data = 'A'.repeat(4 * Math.ceil(14 * 1024 ** 2 / 3));
+        return Response.json({ candidates: [{ content: { parts: [1, 2, 3].map(() => ({
+          inlineData: { mimeType: 'image/png', data },
+        })) } }] });
+      }
+      const foreground = await sharp({ create: { width: 320, height: 400, channels: 4,
+        background: { r: 0, g: 0, b: 0, alpha: 0 } } }).composite([{ input: title, left: 27, top: 37 }]).png().toBuffer();
+      return Response.json({ candidates: [{ content: { parts: [base, foreground].map(bytes => ({
+        inlineData: { mimeType: 'image/png', data: bytes.toString('base64') },
+      })) } }] });
+    }
     if (target.pathname === '/v1/images/edits') {
       if (body.prompt === 'direct asset') return Response.json({ data: [{ download_url: '/v1/images/tasks/direct/assets/0' }] });
       if (body.prompt === 'signed asset') return Response.json({ data: [{ url: 'https://9.9.9.9/canvas-edit.png?signature=fixture' }] });

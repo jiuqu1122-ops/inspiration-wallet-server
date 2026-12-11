@@ -608,7 +608,8 @@ function imageCharge(snapshot: PricingSnapshot, generatedCount?: number): Charge
   const isFlat = snapshot.request.billingMode === 'per_request' || (snapshot.request.billingMode !== 'per_image' && snapshot.pricing.billingType === 'image_flat');
   const unit = (quality ? qualityPrices?.[quality] : undefined) ?? (snapshot.pricing.billingType === 'image_flat'
     ? snapshot.pricing.creditsPerRequest
-    : snapshot.pricing.billingType === 'image_count' ? snapshot.pricing.creditsPerImage : prices[resolution] ?? prices['2k']);
+    : snapshot.pricing.billingType === 'image_count' ? snapshot.pricing.creditsPerImage : prices[resolution] ?? (resolution !== '8k' ? prices['2k'] : undefined));
+  if (unit === undefined) throw new ModelCatalogError('PRICING_NOT_AVAILABLE', 'Published image pricing is missing for the requested resolution', 503);
   const total = isFlat ? creditMicros(unit) : multiplyCredits(unit, BigInt(count));
   return {
     schemaVersion: 1,

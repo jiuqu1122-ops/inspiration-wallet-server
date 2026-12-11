@@ -4,8 +4,9 @@ import { Agent } from 'undici';
 import { decryptProviderSecrets, type ProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl } from '../providers/url.js';
 import { storageService } from '../storage/service.js';
-import { isStoredImageResultUrl } from './image-result-store.js';
-import { configuredImageTaskEnvelope, imageTaskResultContent, providerRequest, resolveImageAdapterResponse,
+import { createImageResultFromResponse, isStoredImageResultUrl } from './image-result-store.js';
+import { GEMINI_NATIVE_RESPONSE_MAX_BYTES } from './gemini-native-limits.js';
+import { bigmodelRequest, configuredImageTaskEnvelope, imageTaskResultContent, providerRequest, resolveImageAdapterResponse,
   persistGeneratedImageResultsAndScheduleMirrors } from './image-service.js';
 import { normalizeImageTaskExecutionConfig } from './image-execution.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
@@ -389,14 +390,17 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
     const inlineReference = () => officialArkSplit && storedMime === 'image/jpeg' ? prepareArkInlineJpeg(image) : image;
     const upstreamImage = arkReferenceUrl ? image : await inlineReference();
     const body = await layerUpstreamBody(config.adapter, { ...input, image: upstreamImage }, route.upstreamModelId, source, {
-      maxLayers: config.maxLayers, canonicalModelKey: model.canonicalModelKey, arkReferenceUrl,
+      maxLayers: config.maxLayers, canonicalModelKey: model.canonicalModelKey, arkReferenceUrl, imageSize: config.imageSize,
     });
     if (officialBeijingArk && 'image' in body && typeof body.image === 'string') {
       arkImageTransport = arkReferenceUrl ? 'signed-url' : 'inline';
       arkImagePayloadBytes = Buffer.byteLength(body.image);
     }
     stage = 'canvas_layer_submit';
-    const submit = (payload: typeof body, timeoutMs: number) => providerRequest(provider, secrets, config.endpoint, payload,
+    const submit = (payload: typeof body, timeoutMs: number) => config.adapter === 'gemini-native'
+      ? bigmodelRequest(provider, secrets, config.endpoint, payload, { 'Idempotency-Key': arkClientRequestId }, timeoutMs,
+        undefined, { maxResponseBytes: GEMINI_NATIVE_RESPONSE_MAX_BYTES })
+      : providerRequest(provider, secrets, config.endpoint, payload,
       timeoutMs, { 'Idempotency-Key': arkClientRequestId, ...(officialBeijingArk ? { 'X-Client-Request-Id': arkClientRequestId } : {}) }, (status, headers) => {
         upstreamResponseStatus = status;
         const id = officialBeijingArk ? headers.get('x-request-id') : null;
@@ -474,7 +478,15 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
       const bytes = arkReader && /^https:\/\//i.test(asset) ? await arkReader.read(asset) : await canvasResultBytes(asset);
       stage = 'canvas_layer_decode';
       return bytes;
-    });
+    }, config.adapter === 'gemini-native' && operation === 'split' ? async (_index, decode) => {
+      const { bytes, ...meta } = await decode();
+      stage = 'result_persistence';
+      const asset = await createImageResultFromResponse(new Response(new Uint8Array(bytes), {
+        headers: { 'content-type': 'image/png', 'content-length': String(bytes.length) },
+      }));
+      stage = 'canvas_layer_decode';
+      return { ...meta, asset };
+    } : undefined);
     stage = 'result_persistence';
     await saveCanvasLayerResult(prisma, userId, requestId, { ...journal, ...taskIdentity() }, reservedCredits, decoded, provider.name, {
       clientRequestId, canonicalModel: model.canonicalModelKey, routeId: route.id, providerId: provider.id, adapterKey: config.adapter,
@@ -504,6 +516,10 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
         arkErrorCode: diagnostic.ark?.code ?? null, arkErrorParameter: diagnostic.ark?.parameter ?? null } : {}),
       upstreamResponseStatus: upstreamResponseStatus ?? null, elapsedMs: Math.round(performance.now() - processingStartedAt) });
     let message: string = stageMessages[stage];
+    if (config.adapter === 'gemini-native' && diagnostic.code === 'IMAGE_SIZE_LIMIT') {
+      message = stage === 'canvas_layer_submit' ? 'Gemini 返回的响应超过 64 MiB 接收上限。'
+        : 'Gemini 返回的图层超过单张 20 MiB 或累计 40 MiB 图片上限。';
+    }
     if (officialArkSplit && stage === 'canvas_layer_submit' && diagnostic.code === 'IMAGE_SIZE_LIMIT') {
       message = '方舟返回的图层数据超过服务端接收上限。';
     }

@@ -6,7 +6,7 @@ import {
 
 function geminiImageSize(resolution?: string) {
   const normalized = String(resolution || '').trim().toUpperCase();
-  return normalized === '1K' || normalized === '4K' ? normalized : '2K';
+  return normalized === '1K' || normalized === '4K' || normalized === '8K' ? normalized : '2K';
 }
 
 function geminiInlineImagePart(source: string) {
@@ -72,6 +72,7 @@ export const geminiNativeImageAdapter: ImageModelAdapter = {
           imageConfig: {
             aspectRatio: input.aspectRatio,
             imageSize: geminiImageSize(input.resolution),
+            ...(input.background === 'transparent' ? { background: 'TRANSPARENT' } : {}),
           },
         },
       },

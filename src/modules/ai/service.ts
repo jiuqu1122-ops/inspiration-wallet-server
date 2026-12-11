@@ -1,6 +1,7 @@
 import { buildFailureDiagnostic, type FailureDiagnostic } from './failure-diagnostic.js';
-import type { AiCapability, AiProviderChannel, Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type AiCapability, type AiProviderChannel, type PrismaClient } from '@prisma/client';
 import { Agent } from 'undici';
+import { appendTaskEventsInTransaction, executionLease, type ModelStreamEvent, type PendingTaskEvent, type TaskExecutionIdentity } from './task-events.js';
 import { env } from '../../config/env.js';
 import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
@@ -121,6 +122,8 @@ function providerFailureMessage(value: unknown): string {
     const candidate = record[key];
     if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
     if (candidate && typeof candidate === 'object') {
+      const details = candidate as Record<string, unknown>;
+      if (typeof details.message === 'string' && details.message.trim()) return details.message.trim();
       const nested = providerFailureMessage(candidate);
       if (nested) return nested;
     }
@@ -306,7 +309,9 @@ export function isAgentProviderFallbackStatus(status: number) {
     && (status >= 500 || isAgentProtocolFallbackStatus(status));
 }
 
-const AGENT_PROVIDER_RETRY_STATUSES = new Set([502, 503, 520, 521, 522, 523]);
+const AGENT_PROVIDER_RETRY_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523]);
+const AGENT_MAX_MODEL_ATTEMPTS = 6; // Original request plus five retries, shared by every route.
+const AGENT_MAX_RETRY_AFTER_MS = 30_000;
 
 export function isAgentProviderRetryStatus(status: number) {
   return AGENT_PROVIDER_RETRY_STATUSES.has(status);
@@ -365,6 +370,7 @@ type AgentToolCallAccumulator = {
   type: string;
   name: string;
   arguments: string;
+  argumentsSnapshot?: boolean;
 };
 
 type AgentChoiceAccumulator = {
@@ -374,6 +380,8 @@ type AgentChoiceAccumulator = {
   reasoningContent: string;
   refusal: string;
   toolCalls: Map<number, AgentToolCallAccumulator>;
+  slotsByCallId: Map<string, number>;
+  wireAliases: Map<number, number>;
   finishReason: unknown;
   logprobs?: unknown;
 };
@@ -393,6 +401,10 @@ export type AgentExecutionOptions = {
   signal?: AbortSignal;
   searchRanking?: { validateResult: (result: unknown) => void };
   onProgress?: (progress: AgentExecutionProgress) => void | Promise<void>;
+  onModelEvents?: (events: ModelStreamEvent[]) => Promise<void>;
+  beforeFinalize?: () => Promise<void>;
+  pendingCheckpointEvents?: () => Promise<PendingTaskEvent[]>;
+  task?: TaskExecutionIdentity;
 };
 
 function objectValue(value: unknown): Record<string, unknown> | null {
@@ -425,18 +437,54 @@ function mergeStreamedToolCalls(
   for (const [fallbackIndex, item] of value.entries()) {
     const call = objectValue(item);
     if (!call) continue;
-    const index = typeof call.index === 'number' ? call.index : fallbackIndex;
-    const existing = accumulator.toolCalls.get(index) ?? {
+    const wireIndex = typeof call.index === 'number' ? call.index : fallbackIndex;
+    const id = typeof call.id === 'string' ? call.id : '';
+    const knownSlot = id ? accumulator.slotsByCallId.get(id) : undefined;
+    // Some streams omit the continuation index or increment it per fragment.
+    // An already established ID identifies the original call even in interleaved events.
+    const index = knownSlot ?? (!id ? accumulator.wireAliases.get(wireIndex) : undefined) ?? wireIndex;
+    if (typeof call.index === 'number' && knownSlot !== undefined && index !== wireIndex
+      && !accumulator.toolCalls.has(wireIndex)) {
+      accumulator.wireAliases.set(wireIndex, index);
+    } else if (index === wireIndex) {
+      accumulator.wireAliases.delete(wireIndex);
+    }
+    const existing: AgentToolCallAccumulator = accumulator.toolCalls.get(index) ?? {
       id: '',
       type: 'function',
       name: '',
       arguments: '',
     };
     const fn = objectValue(call.function);
-    existing.id = appendStableFragment(existing.id, call.id);
+    const mergedId = appendStableFragment(existing.id, id);
+    if (mergedId !== existing.id) {
+      if (existing.id) accumulator.slotsByCallId.delete(existing.id);
+      existing.id = mergedId;
+      accumulator.slotsByCallId.set(mergedId, index);
+    }
     existing.type = typeof call.type === 'string' && call.type ? call.type : existing.type;
     existing.name = appendStableFragment(existing.name, fn?.name);
-    if (typeof fn?.arguments === 'string') existing.arguments += fn.arguments;
+    const args = fn?.arguments;
+    if (typeof args === 'string') {
+      // A parsed object is a complete snapshot, not the start of a text stream.
+      // Accept an empty continuation or identical snapshot echo, never append it.
+      if (existing.argumentsSnapshot) {
+        if (args && args !== existing.arguments) {
+          throw new AgentUpstreamUnconfirmedError('Upstream mixed structured tool arguments with text fragments');
+        }
+      } else {
+        existing.arguments += args;
+      }
+    } else if (objectValue(args)) {
+      // Some compatible gateways send an object instead of the JSON string.
+      // Preserve it, provided it does not rewrite a prefix already projected.
+      const snapshot = JSON.stringify(args);
+      if (!snapshot.startsWith(existing.arguments)) {
+        throw new AgentUpstreamUnconfirmedError('Upstream changed structured tool arguments after a streamed prefix');
+      }
+      existing.arguments = snapshot;
+      existing.argumentsSnapshot = true;
+    }
     accumulator.toolCalls.set(index, existing);
   }
 }
@@ -456,6 +504,8 @@ function mergeStreamedChoice(
     reasoningContent: '',
     refusal: '',
     toolCalls: new Map<number, AgentToolCallAccumulator>(),
+    slotsByCallId: new Map<string, number>(),
+    wireAliases: new Map<number, number>(),
     finishReason: null,
   };
   const delta = objectValue(choice.delta) ?? objectValue(choice.message);
@@ -515,6 +565,53 @@ export class AgentCompletionSseParser {
   private lastPayload: unknown;
   private sawEvent = false;
   private done = false;
+  private events: ModelStreamEvent[] = [];
+  private readonly blocks = new Map<string, { index: number; length: number; id: string; name: string; closed: boolean }>();
+  private nextBlockIndex = 0;
+  private readonly finishedChoices = new Set<number>();
+
+  drainEvents(): ModelStreamEvent[] {
+    const events = this.events;
+    this.events = [];
+    return events;
+  }
+
+  private projectChoice(choice: AgentChoiceAccumulator) {
+    const emit = (key: string, kind: string, text: string, id = '', name = '') => {
+      let block = this.blocks.get(key);
+      if (!block) {
+        block = { index: this.nextBlockIndex++, length: 0, id: '', name: '', closed: false };
+        this.blocks.set(key, block);
+        this.events.push({ type: 'block.start', payload: { blockIndex: block.index, kind, choiceIndex: choice.index } });
+      }
+      if (block.closed) {
+        if (text.length === block.length && id === block.id && name === block.name) return;
+        throw new AgentUpstreamUnconfirmedError('Upstream changed a finished content block');
+      }
+      const delta = text.slice(block.length);
+      if (kind === 'tool_call') {
+        if (delta || id !== block.id || name !== block.name) this.events.push({
+          type: 'tool_call.delta', payload: { blockIndex: block.index, argumentsDelta: delta,
+            ...(id !== block.id ? { id } : {}), ...(name !== block.name ? { name } : {}) },
+        });
+      } else if (delta) this.events.push({ type: 'text.delta', payload: { blockIndex: block.index, text: delta } });
+      block.length = text.length;
+      block.id = id;
+      block.name = name;
+    };
+    for (const [kind, text] of [['text', choice.content], ['reasoning', choice.reasoningContent], ['refusal', choice.refusal]]) {
+      if (text) emit(`${choice.index}:${kind}`, kind!, text);
+    }
+    for (const [slot, call] of choice.toolCalls) emit(`${choice.index}:tool:${slot}`, 'tool_call', call.arguments, call.id, call.name);
+    if (choice.finishReason !== null && choice.finishReason !== undefined && !this.finishedChoices.has(choice.index)) {
+      for (const [key, block] of this.blocks) if (key.startsWith(`${choice.index}:`) && !block.closed) {
+        block.closed = true;
+        this.events.push({ type: 'block.end', payload: { blockIndex: block.index } });
+      }
+      this.events.push({ type: 'model.finish', payload: { choiceIndex: choice.index, finishReason: toInputJson(choice.finishReason) } });
+      this.finishedChoices.add(choice.index);
+    }
+  }
 
   push(chunk: string) {
     if (this.done || !chunk) return;
@@ -548,6 +645,10 @@ export class AgentCompletionSseParser {
     if (!this.done && this.choices.size > 0 && !hasFinishReason) {
       throw new AgentUpstreamUnconfirmedError('Agent channel stream ended unexpectedly');
     }
+    for (const choice of this.choices.values()) if (!this.finishedChoices.has(choice.index)) {
+      choice.finishReason ??= 'stop';
+      this.projectChoice(choice);
+    }
     return buildAgentCompletionResult(this.metadata, this.choices, this.lastPayload);
   }
 
@@ -574,12 +675,23 @@ export class AgentCompletionSseParser {
     this.lastPayload = value;
     const record = objectValue(value);
     if (!record) return;
+    if (providerFailureMessage(value)) {
+      throw new AgentUpstreamUnconfirmedError('Agent stream reported a failure after upstream acceptance');
+    }
     for (const key of ['id', 'created', 'model', 'system_fingerprint', 'service_tier']) {
       if (record[key] !== undefined && record[key] !== null) this.metadata[key] = record[key];
     }
-    if (record.usage !== undefined && record.usage !== null) this.metadata.usage = record.usage;
+    if (record.usage !== undefined && record.usage !== null) {
+      this.metadata.usage = record.usage;
+      this.events.push({ type: 'usage', payload: { usage: toInputJson(record.usage) } });
+    }
     if (Array.isArray(record.choices)) {
-      record.choices.forEach((choice, index) => mergeStreamedChoice(this.choices, choice, index));
+      record.choices.forEach((choice, index) => {
+        mergeStreamedChoice(this.choices, choice, index);
+        const choiceIndex = typeof objectValue(choice)?.index === 'number' ? objectValue(choice)!.index as number : index;
+        const merged = this.choices.get(choiceIndex);
+        if (merged) this.projectChoice(merged);
+      });
     }
   }
 }
@@ -595,6 +707,7 @@ export function looksLikeAgentSsePayload(value: string) {
 export class AgentCompletionResponseAccumulator {
   private parser: AgentCompletionSseParser | null;
   private buffered = '';
+  private jsonEvents: ModelStreamEvent[] = [];
 
   constructor(contentType = '') {
     this.parser = contentType.toLowerCase().includes('text/event-stream')
@@ -619,10 +732,32 @@ export class AgentCompletionResponseAccumulator {
     return this.parser?.isDone() ?? false;
   }
 
+  drainEvents() { return this.parser?.drainEvents() ?? this.jsonEvents.splice(0); }
+
   finish() {
-    return this.parser
-      ? this.parser.finish()
-      : parseAgentCompletionResponseText(this.buffered);
+    if (this.parser) return this.parser.finish();
+    const result = parseAgentCompletionResponseText(this.buffered);
+    if (providerFailureMessage(result)) {
+      throw new AgentUpstreamUnconfirmedError('Agent completion reported a failure after upstream acceptance');
+    }
+    // Keep complete JSON replies on the same wire contract as streamed replies.
+    // Both the projected deltas and final receipt must carry the same JSON text;
+    // consumers may otherwise serialize an object with a different key order.
+    const choices = objectValue(result)?.choices;
+    if (Array.isArray(choices)) for (const value of choices) {
+      const choice = objectValue(value);
+      const message = objectValue(choice?.delta) ?? objectValue(choice?.message);
+      if (!Array.isArray(message?.tool_calls)) continue;
+      for (const call of message.tool_calls) {
+        const fn = objectValue(objectValue(call)?.function);
+        if (fn && objectValue(fn.arguments)) fn.arguments = JSON.stringify(fn.arguments);
+      }
+    }
+    const projection = new AgentCompletionSseParser();
+    projection.push(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`);
+    projection.finish();
+    this.jsonEvents.push(...projection.drainEvents());
+    return result;
   }
 }
 
@@ -731,6 +866,7 @@ class AgentUpstreamHttpError extends Error {
   constructor(
     public readonly status: number,
     public readonly detail: string,
+    public readonly retryAfterMs?: number,
   ) {
     super(detail);
     this.name = 'AgentUpstreamHttpError';
@@ -809,13 +945,12 @@ export function canFallbackToNextAgentProvider(error: unknown) {
 export function canRetrySingleAgentProvider(error: unknown) {
   if (isAgentUpstreamResultUnknown(error)) return false;
   if (error instanceof AgentUpstreamHttpError) {
-    return isAgentProviderRetryStatus(error.status);
+    return isAgentProviderRetryStatus(error.status)
+      && (error.retryAfterMs === undefined || error.retryAfterMs <= AGENT_MAX_RETRY_AFTER_MS);
   }
-  return error instanceof Error && (
-    error.name === 'AbortError'
-    || error.name === 'TypeError'
-    || 'code' in error && ['UPSTREAM_IDLE_TIMEOUT', 'ECONNRESET'].includes(String(error.code))
-  );
+  const record = objectValue(error);
+  const code = objectValue(record?.cause)?.code ?? record?.code;
+  return error instanceof Error && typeof code === 'string' && AGENT_BEFORE_CONNECT_ERRORS.has(code);
 }
 
 export function canTryAlternativeAgentModel(error: unknown) {
@@ -835,13 +970,26 @@ export function canTryAlternativeAgentModel(error: unknown) {
   return error instanceof Error;
 }
 
-function waitForAgentProviderRetry(attempt: number, signal?: AbortSignal) {
+function agentRetryAfterMs(value: string | null): number | undefined {
+  if (!value?.trim() || value.length > 256) return undefined;
+  const normalized = value.trim();
+  const delay = /^\d+(?:\.\d+)?$/.test(normalized)
+    ? Number(normalized) * 1_000
+    : Date.parse(normalized) - Date.now();
+  return Number.isFinite(delay) ? Math.max(0, delay) : undefined;
+}
+
+function waitForAgentProviderRetry(attempt: number, signal?: AbortSignal, retryAfterMs = 0) {
   const base = [1_000, 2_500, 5_500][Math.min(attempt, 2)] ?? 5_500;
-  const delay = base + Math.round(Math.random() * Math.max(250, base * 0.2));
+  const delay = Math.max(base + Math.round(Math.random() * Math.max(250, base * 0.2)), retryAfterMs);
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(resolve, delay);
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, delay);
     const abort = () => {
       clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
       reject(signal?.reason instanceof Error ? signal.reason : new Error('Task cancelled'));
     };
     if (signal?.aborted) abort();
@@ -1015,6 +1163,7 @@ async function requestStreamingCompletion(
     throw new AgentUpstreamHttpError(
       response.status,
       upstreamErrorDetail(response.status, text, redactInlineImages),
+      agentRetryAfterMs(response.headers.get('retry-after')),
     );
   }
   if (!response.body) {
@@ -1037,6 +1186,8 @@ async function requestStreamingCompletion(
       byteCount += chunk.value.byteLength;
       const decoded = decoder.decode(chunk.value, { stream: true });
       accumulator.push(decoded);
+      const events = accumulator.drainEvents();
+      if (events.length) await options?.onModelEvents?.(events);
       const now = Date.now();
       if (firstChunkMs === undefined) {
         firstChunkMs = now - startedAt;
@@ -1070,6 +1221,8 @@ async function requestStreamingCompletion(
     }
     accumulator.push(decoder.decode());
     result = accumulator.finish();
+    const finalEvents = accumulator.drainEvents();
+    if (finalEvents.length) await options?.onModelEvents?.(finalEvents);
   } catch (error) {
     controller.abort();
     if (options?.signal?.aborted || isAgentUpstreamResultUnknown(error)) throw error;
@@ -1079,16 +1232,8 @@ async function requestStreamingCompletion(
   } finally {
     reader.releaseLock();
   }
-  await emitAgentProgress(options, {
-    stage: 'aggregating',
-    progress: 90,
-    provider: provider.name,
-    model,
-    attempt,
-    durationMs: Date.now() - startedAt,
-    ...(firstChunkMs !== undefined ? { firstChunkMs } : {}),
-    upstreamStatus: response.status,
-  });
+  // Post-response bookkeeping belongs outside provider retry/fallback. Its
+  // failure must never generate a second model response after visible deltas.
   return { result, model, byteCount };
 }
 
@@ -1234,10 +1379,19 @@ export async function reserveCredits(
     canonicalModelId?: string | undefined;
     routeId?: string | null | undefined;
     initialResult?: Prisma.InputJsonObject;
+    task?: TaskExecutionIdentity;
   },
 ) {
   const requestedCredits = creditDecimal(input.credits);
   return prisma.$transaction(async (transaction) => {
+    if (input.task) {
+      const claimed = await transaction.aiTask.updateMany({
+        where: { id: input.task.taskId, userId: input.userId, workerId: input.task.workerId,
+          attemptId: input.task.attemptId, ...executionLease(input.task), status: 'RUNNING' },
+        data: { stage: 'preparing' },
+      });
+      if (claimed.count !== 1) throw new CloudAiError('task_ownership_lost', 'Task cancelled or ownership lost', 409);
+    }
     const existing = await transaction.aiRequest.findUnique({
       where: {
         userId_clientRequestId: {
@@ -1295,6 +1449,9 @@ export async function reserveCredits(
         ...(input.initialResult ? { result: input.initialResult } : {}),
       },
     });
+    if (input.task) await transaction.aiTask.update({
+      where: { id: input.task.taskId }, data: { aiRequestId: request.id },
+    });
     await transaction.walletLedger.create({
       data: {
         userId: input.userId,
@@ -1309,7 +1466,7 @@ export async function reserveCredits(
   });
 }
 
-type CreditSettlement = {
+export type CreditSettlement = {
   chargedCredits: string;
   releaseDescription?: string;
   logicalModel?: string | undefined;
@@ -1319,7 +1476,36 @@ type CreditSettlement = {
   result?: Prisma.InputJsonObject;
   breakdown?: Prisma.InputJsonObject;
   resultCondition?: Prisma.AiRequestWhereInput['result'];
+  task?: TaskExecutionIdentity;
+  completionResult?: Prisma.InputJsonObject;
+  attachWalletCharge?: boolean;
 };
+
+export async function checkpointTaskCompletion(prisma: PrismaClient, userId: string, requestId: string, settlement: CreditSettlement,
+  pendingEvents: PendingTaskEvent[] = []) {
+  if (!settlement.task) return;
+  const { task, ...snapshot } = settlement;
+  await prisma.$transaction(async transaction => {
+    const saved = await transaction.aiTask.updateMany({
+      where: { id: task.taskId, userId, workerId: task.workerId, attemptId: task.attemptId, ...executionLease(task), aiRequestId: requestId, status: 'RUNNING' },
+      data: { completionCheckpoint: toInputJson({ v: 1, requestId, settlement: snapshot }), stage: 'completion_received' },
+    });
+    if (saved.count !== 1) throw new CloudAiError('task_ownership_lost', 'Task cancelled or ownership lost before completion checkpoint', 409);
+    if (pendingEvents.length) await appendTaskEventsInTransaction(transaction, task.taskId, task.attemptId, pendingEvents);
+  });
+}
+
+export async function resumeTaskCompletion(prisma: PrismaClient, identity: TaskExecutionIdentity) {
+  const task = await prisma.aiTask.findFirst({ where: { id: identity.taskId, workerId: identity.workerId,
+    attemptId: identity.attemptId, ...executionLease(identity), status: 'RUNNING' } });
+  const checkpoint = objectValue(task?.completionCheckpoint);
+  const snapshot = objectValue(checkpoint?.settlement);
+  if (!task || checkpoint?.v !== 1 || checkpoint.requestId !== task.aiRequestId || !snapshot
+    || typeof snapshot.chargedCredits !== 'string' || !objectValue(snapshot.completionResult)) {
+    throw new Error('A valid server-owned completion checkpoint is required for finalization');
+  }
+  await settleCredits(prisma, task.userId, task.aiRequestId!, { ...snapshot as CreditSettlement, task: identity });
+}
 
 export async function settleCredits(
   prisma: PrismaClient,
@@ -1328,10 +1514,22 @@ export async function settleCredits(
   settlement?: CreditSettlement,
 ) {
   return prisma.$transaction(async (transaction) => {
+    if (settlement?.task) {
+      const task = settlement.task;
+      const claimed = await transaction.aiTask.updateMany({
+        where: { id: task.taskId, userId, workerId: task.workerId, attemptId: task.attemptId,
+          ...executionLease(task), aiRequestId: requestId, status: 'RUNNING' },
+        data: { stage: 'settling' },
+      });
+      if (claimed.count !== 1) throw new CloudAiError('task_ownership_lost', 'Task cancelled or ownership lost', 409);
+    }
     const where: Prisma.AiRequestWhereInput = { id: requestId, userId, status: { in: ['RESERVED', 'PROCESSING'] },
       ...(settlement?.resultCondition ? { result: settlement.resultCondition } : {}) };
     const request = await transaction.aiRequest.findFirst({ where });
-    if (!request) return;
+    if (!request) {
+      if (settlement?.task) throw new CloudAiError('task_settlement_conflict', 'Task request has already reached a terminal state', 409);
+      return;
+    }
     const reserved = creditDecimal(request.estimatedCredits);
     const quota = membershipQuotaFromPricingSnapshot(request.pricingSnapshot);
     const actualUnits = quota?.type === 'LLM_TOKENS' && settlement?.billingResult
@@ -1365,7 +1563,10 @@ export async function settleCredits(
       where,
       data: requestUpdate,
     });
-    if (claimed.count !== 1) return;
+    if (claimed.count !== 1) {
+      if (settlement?.task) throw new CloudAiError('task_settlement_conflict', 'Task request changed during settlement', 409);
+      return;
+    }
     if ((billingResult || settlement?.breakdown) && catalogDelegateAvailable(prisma)) {
       await transaction.aiBillingSettlement.create({
         data: {
@@ -1429,13 +1630,39 @@ export async function settleCredits(
         },
       });
     }
+    if (settlement?.task) {
+      if (!settlement.completionResult) throw new Error('Task completion result is required before settlement');
+      const completion = settlement.completionResult;
+      const finalResult = settlement.attachWalletCharge ? {
+        ...completion,
+        usage: {
+          ...(objectValue(completion.usage) ?? objectValue(objectValue(completion.response)?.usage) ?? {}),
+          walletCharge: { requestId, model: settlement.logicalModel ?? request.logicalModel, credits: charged.toFixed(6) },
+        },
+      } : completion;
+      const now = new Date();
+      await transaction.aiTask.update({
+        where: { id: settlement.task.taskId },
+        data: { status: 'SUCCEEDED', stage: 'completed', progress: 100,
+          result: toInputJson(finalResult), completionCheckpoint: Prisma.DbNull,
+          error: Prisma.DbNull, completedAt: now, heartbeatAt: now },
+      });
+      await appendTaskEventsInTransaction(transaction, settlement.task.taskId, settlement.task.attemptId, [{
+        type: 'task.completed', payload: { resultAvailable: true, billingStatus: 'settled',
+          endpointRef: `/v1/ai/tasks/${settlement.task.taskId}` },
+      }]);
+    }
     return charged.toFixed(6);
   });
 }
 
 export async function releaseCredits(prisma: PrismaClient, userId: string, requestId: string, failureDiagnostic?: FailureDiagnostic,
   result?: Prisma.InputJsonObject, resultCondition?: Prisma.AiRequestWhereInput['result']) {
-  await prisma.$transaction(async (transaction) => {
+  await prisma.$transaction(transaction => releaseCreditsInTransaction(transaction, userId, requestId, failureDiagnostic, result, resultCondition));
+}
+
+export async function releaseCreditsInTransaction(transaction: Prisma.TransactionClient, userId: string, requestId: string,
+  failureDiagnostic?: FailureDiagnostic, result?: Prisma.InputJsonObject, resultCondition?: Prisma.AiRequestWhereInput['result']) {
     const request = await transaction.aiRequest.findUnique({ where: { id: requestId } });
     if (!request || request.userId !== userId || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
     await releaseMembershipQuota(transaction, request.pricingSnapshot);
@@ -1467,7 +1694,6 @@ export async function releaseCredits(prisma: PrismaClient, userId: string, reque
           : 'Agent 请求失败，释放预扣额度',
       },
     });
-  });
 }
 
 export async function releaseRequestCreditsForClientRequest(
@@ -1497,6 +1723,11 @@ export async function executeWalletAgentChat(
   },
   options?: AgentExecutionOptions,
 ) {
+  let modelEventsObserved = false;
+  const executionOptions: AgentExecutionOptions = { ...options, onModelEvents: async events => {
+    if (events.length) modelEventsObserved = true;
+    await options?.onModelEvents?.(events);
+  } };
   const usageContext = options?.searchRanking
     ? 'web_search'
     : resolveAgentUsageContext(input.usageContext, input.clientRequestId);
@@ -1600,6 +1831,7 @@ export async function executeWalletAgentChat(
       : isFixedLlm ? '文字分析节点按次结算预留'
       : 'Agent 请求预扣',
     pricingSnapshot,
+    ...(options?.task ? { task: options.task } : {}),
   });
   try {
     const resolveReferenceImages = createAgentChatReferenceImageResolver(prisma, input.userId, input.messages);
@@ -1636,9 +1868,11 @@ export async function executeWalletAgentChat(
     const failures: string[] = [];
     let result: unknown;
     let requestAttempt = 0;
+    const deferredProviderChannels = new Set<string>();
     let successfulRouteId = route?.id ?? null;
     for (const [index, attempt] of providerAttempts.entries()) {
       const { provider, route: providerRoute } = attempt;
+      if (deferredProviderChannels.has(provider.id)) continue;
       let discoveredModels: string[] = [];
       if (effectiveAutomaticModelSelection) {
         try {
@@ -1679,7 +1913,7 @@ export async function executeWalletAgentChat(
           provider,
           providerAttemptInput,
           false,
-          options,
+          executionOptions,
           requestAttempt,
         );
         successfulRouteId = providerRoute?.id ?? null;
@@ -1690,26 +1924,16 @@ export async function executeWalletAgentChat(
             ? options.signal.reason
             : new Error('Task cancelled');
         }
+        if (modelEventsObserved) throw new AgentUpstreamUnconfirmedError('Model output was already observed; provider replay is forbidden', error);
         if (error instanceof ReferenceUploadError || isAgentUpstreamResultUnknown(error)) throw error;
         let finalError = error;
         const retriedModels: string[] = [];
-        if (canTryAlternativeAgentModel(error) || canRetrySingleAgentProvider(error)) {
+        if (canRetrySingleAgentProvider(error)) {
           const failedModel = resolveConfiguredAgentModel(provider, providerAttemptInput.model) || '';
-          const retryModels = effectiveAutomaticModelSelection
-            ? buildSingleProviderAgentRetryModels(
-              provider,
-              requestedUpstreamModel,
-              discoveredModels,
-              failedModel || discoveredModels[0] || '',
-              canRetrySingleAgentProvider(error),
-            )
-            : canRetrySingleAgentProvider(error) && failedModel
-              ? [failedModel]
-              : [];
-          const attempts: Array<string | null> = retryModels.length > 0
-            ? retryModels
-            : canRetrySingleAgentProvider(error) ? [null] : [];
-          for (const retryModel of attempts) {
+          // One wallet request owns the retry budget. Never multiply it by the
+          // number of routes, and never turn a retry into another model choice.
+          const retryModel = failedModel || null;
+          while (requestAttempt < AGENT_MAX_MODEL_ATTEMPTS && canRetrySingleAgentProvider(finalError)) {
             await emitAgentProgress(options, {
               stage: 'retrying',
               progress: 10,
@@ -1717,14 +1941,15 @@ export async function executeWalletAgentChat(
               model: retryModel ?? failedModel,
               attempt: requestAttempt + 1,
             });
-            await waitForAgentProviderRetry(retriedModels.length, options?.signal);
+            await waitForAgentProviderRetry(requestAttempt - 1, options?.signal,
+              finalError instanceof AgentUpstreamHttpError ? finalError.retryAfterMs : undefined);
             try {
               requestAttempt += 1;
               result = await requestAgentCompletionFromProvider(
                 provider,
                 retryModel ? { ...providerAttemptInput, model: retryModel } : providerAttemptInput,
                 false,
-                options,
+                executionOptions,
                 requestAttempt,
               );
               successfulRouteId = providerRoute?.id ?? null;
@@ -1735,13 +1960,10 @@ export async function executeWalletAgentChat(
                   ? options.signal.reason
                   : new Error('Task cancelled');
               }
+              if (modelEventsObserved) throw new AgentUpstreamUnconfirmedError('Model output was already observed; provider replay is forbidden', retryError);
               if (retryError instanceof ReferenceUploadError || isAgentUpstreamResultUnknown(retryError)) throw retryError;
               finalError = retryError;
               retriedModels.push(retryModel || failedModel || 'default');
-              if (!canTryAlternativeAgentModel(retryError)
-                && !canRetrySingleAgentProvider(retryError)) {
-                break;
-              }
             }
           }
           if (result !== undefined) break;
@@ -1750,13 +1972,18 @@ export async function executeWalletAgentChat(
           ? `（同渠道已重试模型 ${retriedModels.join(' → ')}）`
           : '';
         failures.push(`${provider.name}${modelDetail}：${agentProviderFailureDetail(finalError)}`);
-        const hasNextProvider = index + 1 < providerAttempts.length;
+        // A long Retry-After must not be shortened or bypassed through another
+        // alias on the same channel. A different channel may still be usable.
+        if (finalError instanceof AgentUpstreamHttpError && finalError.retryAfterMs !== undefined
+          && finalError.retryAfterMs > AGENT_MAX_RETRY_AFTER_MS) deferredProviderChannels.add(provider.id);
+        const hasNextProvider = requestAttempt < AGENT_MAX_MODEL_ATTEMPTS
+          && providerAttempts.slice(index + 1).some(next => !deferredProviderChannels.has(next.provider.id));
         if (!hasNextProvider || !canFallbackToNextAgentProvider(finalError)) {
           const lastFailure = failures[failures.length - 1] || '未知通道错误';
           throw new CloudAiError(
             'provider_request_failed',
             providerAttempts.length > 1
-              ? `全部 Agent 渠道请求失败（已尝试 ${failures.length} 个）；末次错误：${lastFailure}`
+              ? `Agent 渠道请求失败（已尝试 ${failures.length} 个渠道、${requestAttempt} 次请求）；末次错误：${lastFailure}`
               : `Agent 渠道请求失败：${lastFailure}`,
             502,
           );
@@ -1792,13 +2019,19 @@ export async function executeWalletAgentChat(
       : usage
       ? `Chat Token 结算 · ${billing.model} · 输入 ${usage.normalInputTokens} · 缓存读 ${usage.cachedInputTokens} · 缓存写 ${usage.cacheWriteTokens} · 输出 ${usage.outputTokens}`
       : `Chat 请求结算 · ${billing.model}`;
-    const settledCredits = await settleCredits(prisma, input.userId, requestId, {
+    const settlement: CreditSettlement = {
       chargedCredits: billing.totalCredits,
       logicalModel: canonicalModelKey,
       billingResult: billing,
       actualRouteId: successfulRouteId,
       description,
-    });
+      ...(options?.task ? { task: options.task, completionResult: toInputJson(result) as Prisma.InputJsonObject,
+        attachWalletCharge: usageContext === 'chat' } : {}),
+    };
+    await checkpointTaskCompletion(prisma, input.userId, requestId, settlement, await options?.pendingCheckpointEvents?.());
+    await emitAgentProgress(options, { stage: 'aggregating', progress: 90 });
+    await options?.beforeFinalize?.();
+    const settledCredits = await settleCredits(prisma, input.userId, requestId, settlement);
     if (usageContext === 'chat' && result && typeof result === 'object' && !Array.isArray(result)) {
       const reply = result as Record<string, unknown>;
       const nested = reply.response as Record<string, unknown> | undefined;
@@ -1813,7 +2046,7 @@ export async function executeWalletAgentChat(
     }
     return result;
   } catch (error) {
-    await releaseCredits(prisma, input.userId, requestId,
+    if (!options?.task) await releaseCredits(prisma, input.userId, requestId,
       buildFailureDiagnostic(error, { stage: 'text_request' }));
     if (isAgentUpstreamResultUnknown(error)) {
       // Keep this out of the legacy desktop's automatic resubmission paths.
@@ -1888,7 +2121,8 @@ Existing profile: ${JSON.stringify(input.existingProfile ?? null)}`;
           model,
           attempt: requestAttempt + 1,
         });
-        await waitForAgentProviderRetry(retry - 1, options?.signal);
+        await waitForAgentProviderRetry(retry - 1, options?.signal,
+          finalError instanceof AgentUpstreamHttpError ? finalError.retryAfterMs : undefined);
       }
       requestAttempt += 1;
       try {
@@ -2000,18 +2234,24 @@ export async function executeWalletInspirationAnalysis(
     routeId: resolved.route?.id ?? null,
     pricingSnapshot,
     description: '图片分析预扣',
+    ...(options?.task ? { task: options.task } : {}),
   });
   try {
     const result = await executeBoundInspirationAnalysis(prisma, input, options, resolved);
-    await settleCredits(prisma, input.userId, requestId, {
+    const settlement: CreditSettlement = {
       chargedCredits: creditDecimal(credits).toFixed(6),
       logicalModel: resolved.model.canonicalModelKey,
       actualRouteId: result.successfulRouteId,
       description: `图片分析结算 · ${resolved.model.canonicalModelKey}`,
-    });
+      ...(options?.task ? { task: options.task, completionResult: toInputJson(result.analysis) as Prisma.InputJsonObject } : {}),
+    };
+    await checkpointTaskCompletion(prisma, input.userId, requestId, settlement, await options?.pendingCheckpointEvents?.());
+    await emitAgentProgress(options, { stage: 'aggregating', progress: 90 });
+    await options?.beforeFinalize?.();
+    await settleCredits(prisma, input.userId, requestId, settlement);
     return result.analysis;
   } catch (error) {
-    await releaseCredits(prisma, input.userId, requestId,
+    if (!options?.task) await releaseCredits(prisma, input.userId, requestId,
       buildFailureDiagnostic(error, { stage: 'text_request' }));
     throw error;
   }

@@ -1,6 +1,7 @@
 // MODEL_CATALOG_STABILITY_PATCH_V1
 import { configuredCatalogFallback } from './configured-catalog-fallback.js';
 import { imageRecoveryDiagnostic } from './image-recovery-diagnostic.js';
+import { GEMINI_NATIVE_RESPONSE_MAX_BYTES } from './gemini-native-limits.js';
 import {
   retryImageRead, imageExplicitTaskId, imagePollDelayMs, imageRetryAfterMs, withoutImageControlFields,
   parseImageRetryAfter, withImagePollHint, imageTaskStopPollingReason,
@@ -1580,12 +1581,18 @@ export async function bigmodelRequest(
   extraHeaders?: Record<string, string>,
   timeoutOverrideMs?: number,
   diagnosticScope?: ImageResponseDiagnosticScope,
+  options?: Pick<ProviderRequestOptions, 'maxResponseBytes'>,
 ) {
+  if (options?.maxResponseBytes !== undefined && (!Number.isSafeInteger(options.maxResponseBytes) || options.maxResponseBytes < 0)) {
+    throw new RangeError('Provider response byte limit must be a nonnegative safe integer');
+  }
   const controller = new AbortController();
+  let activeReader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const timeout = setTimeout(
     () => {
       if (diagnosticScope) diagnosticScope.timeoutTriggered = true;
       controller.abort();
+      void activeReader?.cancel(controller.signal.reason).catch(() => {});
     },
     timeoutOverrideMs ?? IMAGE_GENERATION_TIMEOUT_MS,
   );
@@ -1625,7 +1632,9 @@ export async function bigmodelRequest(
     const response = await fetch(requestUrl, requestInit);
     if (diagnosticScope) markImageResponseHeaders(diagnosticScope, response);
     const bodyStartedAt = performance.now();
-    const text = await response.text();
+    const text = options?.maxResponseBytes === undefined ? await response.text()
+      : await readProviderResponseText(response, operation => operation, reader => { activeReader = reader; }, options.maxResponseBytes);
+    controller.signal.throwIfAborted();
     if (diagnosticScope) markImageResponseBodyComplete(diagnosticScope, text, bodyStartedAt);
     const parseStartedAt = performance.now();
     const parsed = parseProviderResponse(text);
@@ -1639,7 +1648,9 @@ export async function bigmodelRequest(
     }
     return withImagePollHint(parsed.value, response.headers.get('retry-after'));
   } catch (error) {
-    if (error instanceof UpstreamImageError) throw error;
+    // A complete response has already begun. A local size rejection must be
+    // terminal, never a status-0 transport failure that can re-submit generation.
+    if (error instanceof ProviderResponseSizeLimitError || error instanceof UpstreamImageError) throw error;
     throw new UpstreamImageError(
       0,
       error instanceof Error ? error.message : String(error),
@@ -6488,6 +6499,7 @@ export async function generatePreparedImageAdapterImages(
       extraHeaders,
       timeoutOverrideMs,
       diagnosticScope,
+      input.resolution?.trim().toLowerCase() === '8k' ? { maxResponseBytes: GEMINI_NATIVE_RESPONSE_MAX_BYTES } : undefined,
     )
     : (path, body, timeoutOverrideMs, extraHeaders, onResponseStatus, diagnosticScope) => providerRequest(
       provider,

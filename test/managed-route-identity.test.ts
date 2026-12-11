@@ -148,6 +148,12 @@ describe('managed canonical route identity', () => {
     'rejected', 'preconnect', 'truncated', 'stream-reset', 'transport-reset', 'gateway-timeout', 'fallback-truncated',
   ] as const;
   it.each(chatScenarios)('keeps explicit Chat model A on model A routes and handles %s correctly', async (scenario) => {
+    // The wallet-wide retry budget now allows six confirmed preconnect attempts.
+    // Compress only retry backoff; keep provider deadlines and error parsing real.
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const schedule = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) =>
+      schedule(callback, [1_000, 2_500, 5_500].includes(Number(delay)) ? 1 : delay, ...args));
     const routeA1Provider = provider('chat-a-1', 'https://1.1.1.1', 'NEW_API', ['LLM']);
     const routeA2Provider = provider('chat-a-2', 'https://8.8.8.8', 'NEW_API', ['LLM']);
     const modelBProvider = provider('chat-b-1', 'https://9.9.9.9', 'NEW_API', ['LLM']);
@@ -279,9 +285,11 @@ describe('managed canonical route identity', () => {
       messages: [{ role: 'user', content: 'hello' }],
     });
 
-    const succeeds = scenario === 'rejected' || scenario === 'preconnect';
+    const succeeds = scenario === 'rejected';
     if (succeeds) {
       await expect(run).resolves.toMatchObject({ choices: expect.any(Array) });
+    } else if (scenario === 'preconnect') {
+      await expect(run).rejects.toMatchObject({ code: 'provider_request_failed' });
     } else {
       await expect(run).rejects.toMatchObject({ code: 'agent_upstream_result_unknown' });
       const publicError = await run.catch(sanitizeTaskError);
@@ -295,7 +303,7 @@ describe('managed canonical route identity', () => {
     const primarySubmission = { url: 'https://1.1.1.1/v1/chat/completions', model: 'upstream-chat-a-primary' };
     const fallbackSubmission = { url: 'https://8.8.8.8/v1/chat/completions', model: 'upstream-chat-a-fallback' };
     const expectedSubmissions = scenario === 'preconnect'
-      ? [primarySubmission, primarySubmission, fallbackSubmission]
+      ? Array.from({ length: 6 }, () => primarySubmission)
       : succeeds || scenario === 'fallback-truncated' ? [primarySubmission, fallbackSubmission] : [primarySubmission];
     expect(submissions).toEqual(expectedSubmissions);
     const chargeEntries = transaction.walletLedger.create.mock.calls.filter(([entry]) => (

@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { getImageResult, isStoredImageResultUrl } from './image-result-store.js';
 import { jsonRecord, layerCreditsSchema, type LayerMode, type LayerRoute } from './layer-canvas-config.js';
 import { prepareGenericImageDataUrlReference } from './seedream-references.js';
+import { GEMINI_LAYER_INLINE_MAX_BYTES, GEMINI_LAYER_RASTER_MAX_BYTES } from './gemini-native-limits.js';
 
 const unit = z.number().min(0).max(1);
 export const selectionSchema = z.discriminatedUnion('kind', [
@@ -95,12 +96,32 @@ function isArkSeedream55(upstreamModel: string, canonicalModelKey: string) {
 
 export async function layerUpstreamBody(
   adapter: LayerRoute['adapter'], input: CanvasLayerInput, model: string, source: SourceImage,
-  { maxLayers, canonicalModelKey, arkReferenceUrl }:
-  { maxLayers: number; canonicalModelKey: string; arkReferenceUrl?: string | undefined },
+  { maxLayers, canonicalModelKey, arkReferenceUrl, imageSize }:
+  { maxLayers: number; canonicalModelKey: string; arkReferenceUrl?: string | undefined; imageSize?: '1K' | '2K' | '4K' | '8K' | undefined },
 ) {
   const { operation, image, prompt, selection } = input;
   const { width, height } = source;
   if (adapter === 'canvas-json') return { operation, model, image, prompt, selection };
+  if (adapter === 'gemini-native') {
+    const bytes = dataBytes(image);
+    const mimeType = /^data:([^;]+);/.exec(image)?.[1];
+    const parts: Record<string, unknown>[] = [{ text: operation === 'split'
+      ? `将原图拆成独立完整画布图层。第一张仅为底层背景，随后最多${maxLayers}张分别为前景物体、文字等图层；前景必须真实透明，保持原图构图、位置和尺寸。按背景到前景顺序输出每张独立图片，不要拼图、不要重复完整原图。${prompt ? `\n用户要求：${prompt}` : ''}`
+      : arkEditPrompt(prompt, selection) },
+    { inlineData: { mimeType, data: bytes.toString('base64') }, imageMetadata: { referenceType: 'BASE_IMAGE' } }];
+    if (operation === 'edit' && selection?.kind === 'rect') {
+      const left = Math.min(width - 1, Math.floor(selection.x * width)), top = Math.min(height - 1, Math.floor(selection.y * height));
+      const rectangleWidth = Math.max(1, Math.min(width, Math.ceil((selection.x + selection.width) * width)) - left);
+      const rectangleHeight = Math.max(1, Math.min(height, Math.ceil((selection.y + selection.height) * height)) - top);
+      const white = await sharp({ create: { width: rectangleWidth, height: rectangleHeight, channels: 3, background: '#fff' } }).png().toBuffer();
+      const mask = await sharp({ create: { width, height, channels: 3, background: '#000' } })
+        .composite([{ input: white, left, top }]).png().toBuffer();
+      parts.push({ inlineData: { mimeType: 'image/png', data: mask.toString('base64') }, imageMetadata: { referenceType: 'MASK' } });
+    }
+    const transparent = operation === 'edit' && source.alpha && !(await canvasRaster(bytes).stats()).isOpaque;
+    return { contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'],
+      imageConfig: { imageSize: imageSize ?? '2K', background: transparent ? 'TRANSPARENT' : 'AUTO' } } };
+  }
   if (adapter === 'volcengine-ark') {
     const fields = { model, output_format: 'png', watermark: false };
     if (operation === 'split') return { ...fields, response_format: 'url',
@@ -155,11 +176,47 @@ function decodeArkSplit(data: unknown, maxLayers: number) {
 }
 
 export function canvasLayerEditOutput(adapter: LayerRoute['adapter'], raw: unknown): Raster | undefined {
+  if (adapter === 'gemini-native') return geminiLayerImages(raw)[0];
   const root = jsonRecord(raw);
   const preferred = adapter === 'pixel-json' ? jsonRecord(root.result).output : jsonRecord(root.data).image;
   const imageList: unknown = Array.isArray(root.data) && root.data.length === 1 ? root.data[0] : undefined;
   const decoded = raster.safeParse(preferred ?? imageList);
   return decoded.success ? decoded.data : undefined;
+}
+
+function geminiLayerImages(raw: unknown, maxImages = 65): Array<{ b64_json: string }> {
+  const candidates = jsonRecord(raw).candidates;
+  if (!Array.isArray(candidates)) return [];
+  // Alternative candidates are separate answers, not layers of one answer.
+  const parts = jsonRecord(jsonRecord(candidates[0]).content).parts;
+  if (!Array.isArray(parts)) return [];
+  let totalBytes = 0;
+  const images: Array<{ b64_json: string }> = [];
+  for (const part of parts) {
+    const inline = jsonRecord(jsonRecord(part).inlineData ?? jsonRecord(part).inline_data);
+    const mime = inline.mimeType ?? inline.mime_type;
+    if (typeof inline.data !== 'string' || typeof mime !== 'string' || !/^image\/(?:png|jpeg|webp)$/i.test(mime)) continue;
+    if (images.length >= maxImages) throw new Error('Gemini returned more images than the configured layer limit');
+    const bytes = Buffer.byteLength(inline.data, 'base64');
+    totalBytes += bytes;
+    if (bytes > GEMINI_LAYER_RASTER_MAX_BYTES || totalBytes > GEMINI_LAYER_INLINE_MAX_BYTES) {
+      throw new Error('Gemini inline images exceed the byte limit');
+    }
+    // Retain the parsed base64 reference; do not copy every image into a data URI.
+    images.push({ b64_json: inline.data });
+  }
+  return images;
+}
+
+async function decodeGeminiLayers(raw: unknown, maxLayers: number): Promise<DecodedResult> {
+  const images = geminiLayerImages(raw, maxLayers + 1);
+  if (images.length < 2 || images.length > maxLayers + 1) throw new Error('Gemini must return a background and independent foreground layers');
+  if (new Set(images.map(image => image.b64_json)).size !== images.length) throw new Error('Gemini returned duplicate images instead of independent layers');
+  const [base, ...layers] = images;
+  const dimensions = await canvasRasterDimensions(canvasRaster(await canvasResultBytes(base!.b64_json)));
+  return { operation: 'split', width: dimensions.width, height: dimensions.height, base: base!,
+    layers: layers.map((image, index) => ({ name: `图层 ${index + 1}`, image, x: 0, y: 0,
+      width: dimensions.width, height: dimensions.height, opacity: 1 })) };
 }
 
 function decodeResponse(adapter: LayerRoute['adapter'], operation: LayerMode, raw: unknown, maxLayers: number): DecodedResult {
@@ -196,7 +253,7 @@ const dataBytes = (source: string) => {
   return bytes;
 };
 function canvasRaster(bytes: Buffer) {
-  return sharp(bytes, { limitInputPixels: 64_000_000, failOn: 'warning' });
+  return sharp(bytes, { limitInputPixels: 8192 * 8192, failOn: 'warning' });
 }
 async function canvasRasterDimensions(image: Sharp) {
   const info = await image.metadata();
@@ -246,15 +303,25 @@ export type ResolveSplitRaster = (index: number, decode: () => Promise<Normalize
 
 export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter' | 'maxLayers' | 'maxMegapixels'>,
   operation: LayerMode, reply: unknown, readAsset?: ReadLayerAsset, resolveSplitRaster?: ResolveSplitRaster) {
-  const decoded = decodeResponse(config.adapter, operation, reply, config.maxLayers);
+  const decoded = config.adapter === 'gemini-native' && operation === 'split'
+    ? await decodeGeminiLayers(reply, config.maxLayers) : decodeResponse(config.adapter, operation, reply, config.maxLayers);
   let pixels = 0;
   let usedBudgetPixels = 0;
+  let normalizedBytes = 0;
   const assets: string[] = [];
   const read = async (raster: Raster, dimensions?: RasterSize, resize?: RasterSize, requireAlpha = false) => {
     const remaining = config.maxMegapixels * 1_000_000 - usedBudgetPixels;
     const decode = async () => {
       const result = await normalizeRaster(raster, remaining, dimensions, resize, readAsset);
-      if (requireAlpha && !result.alpha) throw new Error('A returned layer is missing its alpha channel');
+      if (config.adapter === 'gemini-native') {
+        normalizedBytes += result.bytes.length;
+        if (result.bytes.length > GEMINI_LAYER_RASTER_MAX_BYTES || normalizedBytes > GEMINI_LAYER_INLINE_MAX_BYTES) {
+          throw new Error('Gemini normalized layer images exceed the byte limit');
+        }
+      }
+      if (requireAlpha && (!result.alpha || config.adapter === 'gemini-native' && !result.transparent)) {
+        throw new Error('A returned layer is missing genuine transparency');
+      }
       return result;
     };
     let saved: SavedCanvasRaster;
@@ -266,7 +333,7 @@ export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter'
     }
     const { asset, originalPixels, budgetPixels, ...meta } = saved;
     const expected = resize ?? dimensions;
-    if (budgetPixels > remaining || (requireAlpha && !meta.alpha)
+    if (budgetPixels > remaining || (requireAlpha && (!meta.alpha || config.adapter === 'gemini-native' && !meta.transparent))
       || (expected && (expected.width !== meta.width || expected.height !== meta.height))) throw new Error('Invalid stored layer raster');
     pixels += originalPixels;
     usedBudgetPixels += budgetPixels;
