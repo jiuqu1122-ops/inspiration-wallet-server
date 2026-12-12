@@ -2,9 +2,13 @@ import Fastify from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { getModelContextCapacity, projectModelContext, readModelCapacity } from '../src/modules/ai/model-context.js';
-import { normalizePublicModelCapabilities } from '../src/modules/ai/model-catalog.js';
+import { normalizeModelCapabilities, normalizePublicModelCapabilities } from '../src/modules/ai/model-catalog.js';
+import { chatModelSettings, resolveChatProtocol } from '../src/modules/ai/reasoning-effort.js';
 import { upstreamContextMetadata } from '../src/modules/ai/upstream-sync.js';
 import { aiRoutes } from '../src/modules/ai/routes.js';
+import { aiModelAdminRoutes } from '../src/modules/ai/model-admin-routes.js';
+
+vi.mock('../src/modules/ai/catalog-seed.js', () => ({ ensureAiCatalogSeeded: vi.fn() }));
 
 const route = (id: string, override: unknown = null) => ({ id, channelId: `private-${id}`, upstreamModelId: `upstream-${id}`,
   enabled: true, upstreamAvailable: true, healthStatus: 'HEALTHY', channel: { id: `private-${id}`, status: 'ACTIVE' }, capabilitiesOverride: override });
@@ -22,6 +26,65 @@ function fixture(capabilities: unknown = {}, routes = [route('one')], routingMod
 }
 
 describe('explicit model context capacity', () => {
+  it('round-trips admin model and route edits via HTTP and revokes desktop options without changing the model protocol', async () => {
+    const f = fixture();
+    const active = f.model.routes[0]!;
+    const update = (record: object) => async ({ data }: { data: object }) => {
+      Object.assign(record, data);
+      return { count: 1 };
+    };
+    Object.assign(f.prisma.aiModel, { updateMany: update(f.model), findUniqueOrThrow: async () => f.model });
+    Object.assign(f.prisma, {
+      $transaction: (operation: (transaction: PrismaClient) => unknown) => operation(f.db),
+      aiModelRoute: { findUnique: async () => ({ ...active, canonicalModel: { modality: 'chat' } }),
+        updateMany: update(active), findUniqueOrThrow: async () => active },
+    });
+    const app = Fastify();
+    app.decorate('prisma', f.db);
+    app.decorate('authenticateAccessToken', async request => { request.user = { sub: 'fixture' } as typeof request.user; });
+    await app.register(aiModelAdminRoutes, { prefix: '/admin' });
+    await app.register(aiRoutes, { prefix: '/v1/ai' });
+    const settings = async () => (await app.inject({ method: 'GET', url: '/v1/ai/models/context?model=selected-chat',
+      headers: { 'X-Drawer-Model-Capabilities': '1' } })).json();
+    const patch = (capabilities: object) => app.inject({ method: 'PATCH', url: '/admin/selected-chat', payload: { capabilities } });
+    try {
+      const capabilities = { chatProtocol: 'responses', supportedReasoningEfforts: ['none', 'high', 'ultra'], defaultReasoningEffort: 'none' };
+      expect((await patch(capabilities)).statusCode).toBe(200);
+      expect(await settings()).toMatchObject({ supportedReasoningEfforts: ['none', 'high', 'ultra'], defaultReasoningEffort: 'none' });
+      const capabilitiesOverride = { chatProtocol: 'chat_completions', supportedReasoningEfforts: ['none', 'ultra'] };
+      const saved = await app.inject({ method: 'PATCH', url: '/admin/routes/one', payload: { capabilitiesOverride } });
+      expect(saved.statusCode).toBe(200);
+      const admin = (await app.inject({ method: 'GET', url: '/admin/selected-chat' })).json();
+      expect(admin).toMatchObject({ capabilities, routes: [{ capabilitiesOverride }] });
+      expect(resolveChatProtocol(admin.capabilities, admin.routes[0].capabilitiesOverride)).toBe('chat_completions');
+      expect(await settings()).toMatchObject({ supportedReasoningEfforts: ['none', 'ultra'], defaultReasoningEffort: 'none' });
+      expect((await patch({ ...capabilities, defaultReasoningEffort: 'low' })).statusCode).toBe(400);
+      expect((await patch({ ...capabilities, chatProtocol: 'unknown' })).statusCode).toBe(400);
+      expect((await patch({ chatProtocol: 'responses', supportedReasoningEfforts: [] })).statusCode).toBe(200);
+      const disabled = await settings();
+      expect(disabled).not.toHaveProperty('supportedReasoningEfforts');
+      expect(disabled).not.toHaveProperty('defaultReasoningEffort');
+      expect(f.model.capabilities).toEqual({ chatProtocol: 'responses', supportedReasoningEfforts: [] });
+    } finally { await app.close(); }
+  });
+  it('uses only configured chat protocols with route precedence', () => {
+    expect(resolveChatProtocol({}, undefined)).toBe('chat_completions');
+    expect(resolveChatProtocol({ chatProtocol: 'responses' }, {})).toBe('responses');
+    expect(resolveChatProtocol({ chatProtocol: 'responses' }, { chatProtocol: 'chat_completions' })).toBe('chat_completions');
+    expect(() => normalizeModelCapabilities({ chatProtocol: 'https://other.test' })).toThrow();
+  });
+  it('requires explicit model settings and applies restrictions on all fallback routes', () => {
+    const configured = { supportedReasoningEfforts: ['ultra', 'none', 'high'], defaultReasoningEffort: 'high', supportsVision: true };
+    expect(normalizeModelCapabilities(configured)).toMatchObject({ supportedReasoningEfforts: ['none', 'high', 'ultra'] });
+    expect(() => normalizeModelCapabilities({ ...configured, defaultReasoningEffort: 'low' })).toThrow();
+    expect(() => normalizeModelCapabilities({ supportedReasoningEfforts: ['invalid'] })).toThrow();
+    expect(chatModelSettings({}, [configured])).toEqual({ supportsVision: true });
+    expect(chatModelSettings({}, [{ supportsVision: true }, {}])).toEqual({});
+    expect(chatModelSettings(configured, [null, { supportedReasoningEfforts: ['none', 'low'], supportsVision: false }]))
+      .toEqual({ supportedReasoningEfforts: ['none'], supportsVision: false });
+    expect(chatModelSettings(configured, [{ supportedReasoningEfforts: [] }])).toEqual({ supportsVision: true });
+    expect(chatModelSettings(configured, [null])).toMatchObject({ defaultReasoningEffort: 'high' });
+  });
   it('never treats a price tier, input pricing bound, or model name as a window', () => {
     expect(readModelCapacity({ contextTiers: [{ maxInputTokens: 272000 }], maxInputTokens: 272000 })).toEqual({ contextWindowTokens: undefined, maxOutputTokens: undefined });
     expect(projectModelContext('gpt-future-1m', { contextTiers: [{ maxInputTokens: 272000 }] }, [{ key: 'route', override: null, discovery: null }]))
@@ -103,7 +166,8 @@ describe('read-only catalog capacity resolution', () => {
     expect(await getModelContextCapacity({} as PrismaClient, 'auto')).toMatchObject({ canonicalModelId: null, contextWindowTokens: null, source: 'unknown' });
   });
   it('authenticates GET, validates its query and returns no private route or raw discovery data', async () => {
-    const f = fixture({ contextWindowTokens: 1_048_576, maxOutputTokens: 32768 });
+    const f = fixture({ contextWindowTokens: 1_048_576, maxOutputTokens: 32768, supportsVision: true,
+      supportedReasoningEfforts: ['high', 'none'], defaultReasoningEffort: 'none' });
     const app = Fastify(); app.decorate('prisma', f.db);
     app.decorate('authenticateAccessToken', async (request, reply) => {
       if (request.headers.authorization !== 'Bearer test-only') return reply.code(401).send({ error: 'unauthorized' });
@@ -118,6 +182,11 @@ describe('read-only catalog capacity resolution', () => {
       const result = await app.inject({ method: 'GET', url: '/v1/ai/models/context?model=selected-chat', headers });
       expect(result.statusCode).toBe(200); expect(result.json()).toMatchObject({ canonicalModelId: 'selected-chat', contextWindowTokens: 1_048_576, maxOutputTokens: 32768 });
       expect(result.body).not.toMatch(/private-one|upstream-one|internal-db-id/);
+      expect(result.body).not.toMatch(/Reasoning|supportsVision/);
+      const extended = await app.inject({ method: 'GET', url: '/v1/ai/models/context?model=selected-chat',
+        headers: { ...headers, 'X-Drawer-Model-Capabilities': '1' } });
+      expect(extended.json()).toMatchObject({ supportedReasoningEfforts: ['none', 'high'], defaultReasoningEffort: 'none', supportsVision: true });
+      expect(extended.body).not.toMatch(/private-one|upstream-one|internal-db-id/);
     } finally { await app.close(); }
   });
 });

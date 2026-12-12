@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildAgentProviderRequestBody } from '../src/modules/ai/service.js';
+import { reasoningEfforts } from '../src/modules/ai/reasoning-effort.js';
 import {
   agentTaskPayloadSchema,
   agentToolChoiceSchema,
@@ -52,6 +53,17 @@ describe('Agent tool choice compatibility', () => {
       tools: [{ type: 'function', function: { name: 'generate_image_variants' } }],
       tool_choice: forcedImageVariants,
     });
+  });
+
+  it('serializes only supported literal reasoning_effort values without temperature', () => {
+    const messages = [{ role: 'user', content: 'hello' }];
+    for (const reasoningEffort of reasoningEfforts) {
+      const payload = agentTaskPayloadSchema.parse({ messages, reasoningEffort });
+      expect(buildAgentProviderRequestBody(payload)).toEqual({ messages, reasoning_effort: reasoningEffort });
+    }
+    for (const reasoningEffort of ['auto', 'HIGH', '', true, null, 123, {}]) {
+      expect(agentTaskPayloadSchema.safeParse({ messages, reasoningEffort }).success).toBe(false);
+    }
   });
 
   it('defaults to auto for old clients and omits tool_choice without tools', () => {

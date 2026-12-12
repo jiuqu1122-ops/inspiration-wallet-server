@@ -167,7 +167,7 @@ describe('managed canonical route identity', () => {
       status: 'PUBLISHED',
       routingMode: 'MANAGED',
       billingType: 'token',
-      capabilities: {},
+      capabilities: { supportedReasoningEfforts: ['none', 'high'], defaultReasoningEffort: 'high' },
       defaultRouteId: 'route-a-1',
       routes: [
         {
@@ -234,6 +234,8 @@ describe('managed canonical route identity', () => {
     vi.stubGlobal('fetch', vi.fn(async (source: RequestInfo | URL, init?: RequestInit) => {
       const url = String(source);
       const body = JSON.parse(String(init?.body)) as { model: string };
+      expect(body).toMatchObject({ reasoning_effort: scenario === 'rejected' ? 'none' : 'high' });
+      expect(body).not.toHaveProperty('temperature');
       submissions.push({ url, model: body.model });
       const primary = url.startsWith(routeA1Provider.baseUrl);
       if (primary && (scenario === 'rejected' || scenario === 'fallback-truncated')) {
@@ -277,9 +279,16 @@ describe('managed canonical route identity', () => {
       }), { status: 200, headers: { 'content-type': 'application/json' } });
     }));
 
+    await expect(executeWalletAgentChat(prisma, {
+      userId: 'user-1', clientRequestId: 'revoked-request', model: 'chat-model-a',
+      usageContext: 'chat', messages: [{ role: 'user', content: 'hello' }], reasoningEffort: 'ultra',
+    })).rejects.toMatchObject({ code: 'reasoning_effort_unavailable' });
+    expect(submissions).toHaveLength(0);
+    expect(transaction.aiRequest.create).not.toHaveBeenCalled();
     const run = executeWalletAgentChat(prisma, {
       userId: 'user-1',
       clientRequestId: 'explicit-chat-a',
+      ...(scenario === 'rejected' && { reasoningEffort: 'none' }),
       model: 'chat-model-a',
       usageContext: 'chat',
       messages: [{ role: 'user', content: 'hello' }],

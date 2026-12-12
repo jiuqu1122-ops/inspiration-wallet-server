@@ -45,7 +45,9 @@ describe('upstream model modality inference', () => {
   it('syncs a saved Bigmodel chat channel with the legacy IMAGE default into the chat catalog', async () => {
     const channel = { ...provider('BIGMODEL', ['IMAGE']), defaultModel: 'gpt-6.1-sol' };
     const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
-      data: [{ id: 'gpt-6.1-sol' }, { id: 'custom-chat-alias' }, { id: 'gpt-image-2' }],
+      data: [{ id: 'gpt-6.1-sol', capabilities: {
+        supportsVision: true, chatProtocol: 'responses', supportedReasoningEfforts: ['ultra'], defaultReasoningEffort: 'ultra',
+      } }, { id: 'custom-chat-alias' }, { id: 'gpt-image-2' }],
     }));
     vi.stubGlobal('fetch', fetchMock);
     const upsert = vi.fn();
@@ -57,6 +59,7 @@ describe('upstream model modality inference', () => {
       aiUpstreamDiscovery: { findUnique: vi.fn(async () => null), upsert },
     } as unknown as PrismaClient;
     await expect(syncUpstreamModels(prisma, channel.id)).resolves.toMatchObject({ discovered: 3, unmapped: 3 });
+    expect(upsert.mock.calls[0]?.[0].create.capabilities).toEqual({ supportsVision: true });
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://8.8.8.8/v1/models', expect.anything());
     const headers = new Headers(fetchMock.mock.calls[0]?.[1].headers);
     expect(headers.get('authorization')).toBe('Bearer sk-test');

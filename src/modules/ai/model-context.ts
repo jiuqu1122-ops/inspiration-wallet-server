@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { PrismaClient } from '@prisma/client';
 import { legacyUpstreamModelForCanonical, ModelCatalogError, resolveAutomaticChatModel, resolveCatalogModel } from './model-catalog.js';
 import { isDefaultAgentModelSentinel } from './service.js';
+import { chatModelSettings } from './reasoning-effort.js';
 
 export type ModelContextSource = 'canonical-config' | 'route-config' | 'discovery' | 'mixed' | 'unknown';
 export type ModelContextCapacity = {
@@ -59,7 +60,7 @@ export function projectModelContext(canonicalModelId: string | null, capabilitie
 }
 
 /** Mirrors the actual managed/legacy fallback set without contacting an upstream or spending credits. */
-export async function getModelContextCapacity(prisma: PrismaClient, selectedModel?: string) {
+export async function getModelContextCapacity(prisma: PrismaClient, selectedModel?: string, includeSettings = false) {
   const resolved = isDefaultAgentModelSentinel(selectedModel) ? await resolveAutomaticChatModel(prisma)
     : await resolveCatalogModel(prisma, selectedModel ?? '', 'chat', { requireEnabled: true });
   if (!resolved) return projectModelContext(null, {}, []);
@@ -79,7 +80,11 @@ export async function getModelContextCapacity(prisma: PrismaClient, selectedMode
   });
   const key = (channel: string, upstream: string) => JSON.stringify([channel, upstream]);
   const contexts = new Map(discoveries.map(row => [key(row.channelId, row.upstreamModelId), row.context]));
-  return projectModelContext(model.canonicalModelKey, model.capabilities, routes.map(route => ({
+  const capacity = projectModelContext(model.canonicalModelKey, model.capabilities, routes.map(route => ({
     key: key(route.channelId, route.upstreamModelId), override: route.override, discovery: contexts.get(key(route.channelId, route.upstreamModelId)),
   })));
+  // Legacy clients reject unknown metadata fields. Extend only the negotiated response.
+  return includeSettings
+    ? { ...capacity, ...chatModelSettings(model.capabilities, routes.map(route => route.override)) }
+    : capacity;
 }

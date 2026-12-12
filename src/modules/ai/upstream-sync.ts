@@ -177,6 +177,14 @@ function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: str
   if (!upstreamModelId) return null;
   const record = objectValue(item) ?? {};
   const modality = inferSuggestedModality(provider, upstreamModelId, item);
+  // Discovery may describe a model, but only the administrator selects the request protocol and effort options.
+  const declared = objectValue(record.capabilities);
+  const capabilities = declared && { ...declared };
+  if (capabilities) {
+    delete capabilities.chatProtocol;
+    delete capabilities.supportedReasoningEfforts;
+    delete capabilities.defaultReasoningEffort;
+  }
   const availableValue = record.available ?? record.enabled ?? record.active;
   const availability = availableValue === false
     ? 'UNAVAILABLE'
@@ -186,7 +194,7 @@ function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: str
     upstreamModelId,
     modality,
     availability,
-    capabilities: jsonValue(record.capabilities),
+    capabilities: jsonValue(capabilities ?? record.capabilities),
     context: upstreamContextMetadata(record),
     resolution: jsonValue(record.resolution ?? record.resolutions),
     duration: jsonValue(record.duration ?? record.durations),

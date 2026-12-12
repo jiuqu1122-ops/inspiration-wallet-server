@@ -51,12 +51,14 @@ import {
 import { parseTaskEventCursor, readTaskEventPage } from './task-events.js';
 import { TaskEventNotifications } from './task-event-notifications.js';
 import { getModelContextCapacity } from './model-context.js';
+import { reasoningEffortSchema } from './reasoning-effort.js';
 
 const chatSchema = z.object({
   clientRequestId: z.string().trim().min(8).max(128),
   messages: z.array(z.unknown()).min(1).max(200),
   tools: z.array(z.unknown()).max(100).optional(),
   toolChoice: agentToolChoiceSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
   model: z.string().trim().min(1).max(200).optional(),
   usageContext: z.enum(AGENT_USAGE_CONTEXTS).optional(),
 }).strict();
@@ -206,7 +208,8 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
   app.get('/models/context', { preHandler: app.authenticateAccessToken, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
     const query = z.object({ model: z.string().trim().min(1).max(200).optional() }).strict().safeParse(request.query);
     if (!query.success) return reply.code(400).send({ error: 'invalid_request', message: '模型容量查询参数无效' });
-    try { return await getModelContextCapacity(app.prisma, query.data.model); }
+    reply.header('Vary', 'X-Drawer-Model-Capabilities').header('Cache-Control', 'private, no-store');
+    try { return await getModelContextCapacity(app.prisma, query.data.model, request.headers['x-drawer-model-capabilities'] === '1'); }
     catch (error) { return knownError(reply, error); }
   });
   app.get(

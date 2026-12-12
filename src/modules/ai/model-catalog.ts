@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { isLayerTaskModel } from './layer-canvas-config.js';
+import { chatProtocolSchema, normalizeReasoningSettings } from './reasoning-effort.js';
 
 export type AiModality = 'chat' | 'image' | 'video' | 'audio';
 
@@ -288,6 +289,10 @@ export function normalizeModelCapabilities(value: Prisma.InputJsonValue): Prisma
     ? value as Prisma.InputJsonObject
     : {};
   const normalized = { ...source };
+  Object.assign(normalized, normalizeReasoningSettings(source));
+  if (source.chatProtocol !== undefined && !chatProtocolSchema.safeParse(source.chatProtocol).success) {
+    throw new Error('无效的聊天接口协议');
+  }
   for (const key of ['supportsLayerSplit', 'supportsInteractiveEdit', 'supportsVision']) {
     if (source[key] !== undefined && typeof source[key] !== 'boolean') throw new Error(`${key} must be a boolean`);
   }

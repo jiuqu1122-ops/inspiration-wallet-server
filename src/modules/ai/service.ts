@@ -7,6 +7,8 @@ import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
 import { MIN_AI_IMAGE_TAGS, normalizeImageTagAnalysis } from './tag-analysis.js';
 import { extractChatTokenUsage } from './chat-pricing.js';
+import { chatModelSettings, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
+import { buildResponsesBody, ResponsesProjection } from './responses-adapter.js';
 import { creditDecimal } from '../wallets/credit-amount.js';
 import { createAgentChatReferenceImageResolver, ReferenceUploadError } from './reference-upload-service.js';
 import { ensureAiCatalogSeeded } from './catalog-seed.js';
@@ -559,6 +561,11 @@ function buildAgentCompletionResult(
 }
 
 export class AgentCompletionSseParser {
+  private readonly responses?: ResponsesProjection;
+  constructor(protocol: ChatProtocol = 'chat_completions') {
+    if (protocol === 'responses') this.responses = new ResponsesProjection();
+  }
+
   private buffer = '';
   private readonly metadata: Record<string, unknown> = {};
   private readonly choices = new Map<number, AgentChoiceAccumulator>();
@@ -635,8 +642,11 @@ export class AgentCompletionSseParser {
   }
 
   finish() {
-    if (this.buffer.trim()) this.consumeEvent(this.buffer);
+    if (!this.done && this.buffer.trim()) this.consumeEvent(this.buffer);
     this.buffer = '';
+    if (this.responses && !this.responses.done) {
+      throw new AgentUpstreamUnconfirmedError('Responses stream ended before final confirmation');
+    }
     if (!this.sawEvent) {
       throw new CloudAiError('provider_invalid_response', 'Agent channel stream did not contain an event', 502);
     }
@@ -671,6 +681,11 @@ export class AgentCompletionSseParser {
       value = JSON.parse(data) as unknown;
     } catch {
       throw new CloudAiError('provider_invalid_response', 'Agent channel returned an invalid stream event', 502);
+    }
+    if (this.responses) {
+      value = this.responses.accept(value);
+      if (!value) return;
+      this.done = this.responses.done;
     }
     this.lastPayload = value;
     const record = objectValue(value);
@@ -709,9 +724,9 @@ export class AgentCompletionResponseAccumulator {
   private buffered = '';
   private jsonEvents: ModelStreamEvent[] = [];
 
-  constructor(contentType = '') {
+  constructor(contentType = '', private readonly protocol: ChatProtocol = 'chat_completions') {
     this.parser = contentType.toLowerCase().includes('text/event-stream')
-      ? new AgentCompletionSseParser()
+      ? new AgentCompletionSseParser(protocol)
       : null;
   }
 
@@ -723,7 +738,7 @@ export class AgentCompletionResponseAccumulator {
     }
     this.buffered += chunk;
     if (!looksLikeAgentSsePayload(this.buffered)) return;
-    this.parser = new AgentCompletionSseParser();
+    this.parser = new AgentCompletionSseParser(this.protocol);
     this.parser.push(this.buffered);
     this.buffered = '';
   }
@@ -753,11 +768,11 @@ export class AgentCompletionResponseAccumulator {
         if (fn && objectValue(fn.arguments)) fn.arguments = JSON.stringify(fn.arguments);
       }
     }
-    const projection = new AgentCompletionSseParser();
+    const projection = new AgentCompletionSseParser(this.protocol);
     projection.push(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`);
-    projection.finish();
+    const normalized = projection.finish();
     this.jsonEvents.push(...projection.drainEvents());
-    return result;
+    return this.protocol === 'responses' ? normalized : result;
   }
 }
 
@@ -1069,6 +1084,7 @@ async function requestStreamingCompletion(
   options: AgentExecutionOptions | undefined,
   attempt: number,
   redactInlineImages = false,
+  protocol: ChatProtocol = 'chat_completions',
 ) {
   const secrets = decryptProviderSecrets(provider.encryptedSecrets);
   const controller = linkedAbortController(options?.signal);
@@ -1083,10 +1099,8 @@ async function requestStreamingCompletion(
       model,
       attempt,
     });
-    // Bigmodel/Mikoto/USELG use the OpenAI-compatible text route here. Their
-    // native image protocols are isolated in image-service.ts and never share
-    // this body.
-    const endpoint = providerEndpoint(provider.baseUrl, '/v1/chat/completions');
+    const chat = protocol === 'chat_completions';
+    const endpoint = providerEndpoint(provider.baseUrl, chat ? '/v1/chat/completions' : '/v1/responses');
     const send = (includeUsage: boolean) => fetch(endpoint, {
       method: 'POST',
       headers: upstreamHeaders(secrets.apiKey, secrets.headers),
@@ -1124,12 +1138,12 @@ async function requestStreamingCompletion(
         firstResponseTimeout = undefined;
       }
     };
-    response = await sendAndWaitForFirstResponse(true);
+    response = await sendAndWaitForFirstResponse(chat);
     // Some older OpenAI-compatible gateways reject stream_options entirely.
     // A rejected 400/422 request has not generated output, so retrying once
     // without this optional field preserves compatibility; billing then uses
     // the configured fixed fallback if the gateway omits usage.
-    if (response.status === 400 || response.status === 422) {
+    if (chat && (response.status === 400 || response.status === 422)) {
       await response.body?.cancel().catch(() => undefined);
       response = await sendAndWaitForFirstResponse(false);
     }
@@ -1173,7 +1187,7 @@ async function requestStreamingCompletion(
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const accumulator = new AgentCompletionResponseAccumulator(contentType);
+  const accumulator = new AgentCompletionResponseAccumulator(contentType, protocol);
   let firstChunkMs: number | undefined;
   let lastProgressAt = 0;
   let byteCount = 0;
@@ -1241,9 +1255,11 @@ export function buildAgentProviderRequestBody(input: {
   messages: unknown[];
   tools?: unknown[] | undefined;
   toolChoice?: unknown;
+  reasoningEffort?: ReasoningEffort | undefined;
 }) {
   return {
     messages: input.messages,
+    ...(input.reasoningEffort !== undefined && { reasoning_effort: input.reasoningEffort }),
     ...(input.tools?.length
       ? {
           tools: input.tools,
@@ -1259,8 +1275,10 @@ async function requestAgentCompletionFromProvider(
     messages: unknown[];
     geminiMessages: () => Promise<unknown[]>;
     canonicalModelKey: string;
+    chatProtocol: ChatProtocol;
     tools?: unknown[] | undefined;
     toolChoice?: unknown;
+    reasoningEffort?: ReasoningEffort | undefined;
     model?: string | undefined;
     usageContext?: string | undefined;
   },
@@ -1283,10 +1301,13 @@ async function requestAgentCompletionFromProvider(
   const { result } = await requestStreamingCompletion(
     provider,
     model,
-    buildAgentProviderRequestBody({ ...input, messages }),
+    input.chatProtocol === 'responses'
+      ? buildResponsesBody({ ...input, messages })
+      : buildAgentProviderRequestBody({ ...input, messages }),
     options,
     attempt,
     inlineImages,
+    input.chatProtocol,
   );
   const providerFailure = providerFailureMessage(result);
   if (providerFailure) {
@@ -1718,6 +1739,7 @@ export async function executeWalletAgentChat(
     messages: unknown[];
     tools?: unknown[] | undefined;
     toolChoice?: unknown;
+    reasoningEffort?: ReasoningEffort | undefined;
     model?: string | undefined;
     usageContext?: string | undefined;
   },
@@ -1809,6 +1831,16 @@ export async function executeWalletAgentChat(
   if (explicitCanonicalRequest) {
     assertCanonicalModelIdentity(explicitCanonicalRequest, canonicalModelKey);
   }
+  // Recheck the worker's live route set before reserving credits, even for queued or stale clients.
+  const settings = usageContext === 'chat' && resolved
+    ? chatModelSettings(canonicalModel?.capabilities, strictCanonicalRoutes
+      ? resolved.enabledRoutes.filter(candidate => candidate.channelId && candidate.channel).map(candidate => candidate.capabilitiesOverride)
+      : allProviders.map(provider => resolved.enabledRoutes.find(candidate => candidate.channelId === provider.id)?.capabilitiesOverride))
+    : {};
+  if (input.reasoningEffort !== undefined && !settings.supportedReasoningEfforts?.includes(input.reasoningEffort)) {
+    throw new CloudAiError('reasoning_effort_unavailable', '所选模型已不支持该推理强度，请重新选择。本次未提交上游请求。', 400);
+  }
+  const reasoningEffort = input.reasoningEffort ?? settings.defaultReasoningEffort;
   const pricingSnapshot = canonicalModel
     ? await capturePricingSnapshot(prisma, canonicalModel, route?.id ?? null, {
       fallbackCredits: fallbackCredits.toString(),
@@ -1838,6 +1870,7 @@ export async function executeWalletAgentChat(
     let geminiMessages: Promise<unknown[]> | undefined;
     const providerInput = {
       ...input,
+      reasoningEffort,
       usageContext,
       canonicalModelKey,
       messages: await resolveReferenceImages(),
@@ -1893,9 +1926,11 @@ export async function executeWalletAgentChat(
         ?? (canonicalModel ? legacyUpstreamModelForCanonical(canonicalModelKey, 'chat') : input.model);
       const modelCandidates = buildAgentModelCandidates(provider, requestedUpstreamModel, discoveredModels);
       const initialModel = modelCandidates[0];
-      const providerAttemptInput = initialModel
-        ? { ...providerInput, model: initialModel }
-        : providerInput;
+      const providerAttemptInput = {
+        ...providerInput,
+        ...(initialModel && { model: initialModel }),
+        chatProtocol: resolveChatProtocol(canonicalModel?.capabilities, providerRoute?.capabilitiesOverride),
+      };
       console.info('[ai_route_attempt]', {
         requestedCanonicalModel: requestedCanonicalModel ?? (automaticModelSelection ? 'automatic' : input.model),
         resolvedCanonicalModel: canonicalModelKey,

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { AGENT_USAGE_CONTEXTS } from './usage-context.js';
+import { reasoningEffortSchema } from './reasoning-effort.js';
 
 export const agentToolChoiceSchema = z.union([
   z.enum(['auto', 'none', 'required']),
@@ -15,6 +16,7 @@ export const agentTaskPayloadSchema = z.object({
   messages: z.array(z.unknown()).min(1).max(200),
   tools: z.array(z.unknown()).max(100).optional(),
   toolChoice: agentToolChoiceSchema.optional(),
+  reasoningEffort: reasoningEffortSchema.optional(),
   model: z.string().trim().min(1).max(200).optional(),
   usageContext: z.enum(AGENT_USAGE_CONTEXTS).optional(),
 }).strict();
