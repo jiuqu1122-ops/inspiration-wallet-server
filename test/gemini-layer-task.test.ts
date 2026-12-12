@@ -74,6 +74,81 @@ test('does not accept fewer images than the pending task requested', async () =>
   expect(read).toHaveBeenCalledTimes(1);
 });
 
+const pendingSplit = { task_id: id, status: 'processing', image_requested: 1, image_succeeded: 0, image_failed: 0 };
+const sixFiles = Array.from({ length: 6 }, (_, i) => ({ status: 'success', signed_url: baseUrl + '/layer-' + i }));
+const completedSplit = { task_id: id, status: 'success', image_requested: 6, image_succeeded: 6, image_failed: 0,
+  result_url: result, assets: sixFiles };
+
+test('uses the confirmed split count from the same task after a one-image estimate', async () => {
+  const { read, run, onShape } = fixture();
+  read.mockResolvedValueOnce(completedSplit);
+  await expect(run(pendingSplit)).resolves.toEqual(sixFiles.map(file => ({ url: file.signed_url })));
+  expect(read).toHaveBeenCalledExactlyOnceWith(baseUrl + task + '?view=summary', 'status', expect.any(Number));
+  expect(onShape).toHaveBeenLastCalledWith(expect.objectContaining({
+    completed: true, manifest: 6, candidates: 0, hasTaskId: true, hasResultUrl: true,
+    priorRequested: 1, requested: 6, succeeded: 6, failed: 0,
+  }));
+  expect(JSON.stringify(onShape.mock.calls)).not.toMatch(/https|imgtask|signed_url/);
+});
+
+test('does not freeze the estimate on a status-only response before the task result', async () => {
+  const { read, run } = fixture();
+  read.mockResolvedValueOnce({ ...pendingSplit, status: 'dispatching', image_requested: 6 })
+    .mockResolvedValueOnce({ task_id: id, status: 'success', result_url: result })
+    .mockResolvedValueOnce(completedSplit);
+  await expect(run({ ...pendingSplit, status: 'queue' })).resolves.toHaveLength(6);
+  expect(read.mock.calls.map(call => call[1])).toEqual(['status', 'status', 'result']);
+});
+
+test.each([
+  { assets: sixFiles },
+  { task_id: id, status: 'success', image_requested: 6, assets: sixFiles },
+  { ...completedSplit, media_available: false },
+])('requires confirmation when two processing updates disagree %#', async last => {
+  const { read, run } = fixture();
+  read.mockResolvedValueOnce({ ...pendingSplit, image_requested: 6 }).mockResolvedValueOnce(last);
+  await expect(run(pendingSplit)).rejects.toMatchObject({ reason: 'incomplete', detail: 'changed_count' });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+test('does not let a second success change a confirmed total', async () => {
+  const { read, run } = fixture();
+  read.mockResolvedValueOnce({ ...completedSplit, assets: [] })
+    .mockResolvedValueOnce({ ...success, image_failed: 0, assets });
+  await expect(run(pendingSplit)).rejects.toMatchObject({ reason: 'incomplete', detail: 'changed_count' });
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+test('retains the confirmed count when the completed summary links a separate result', async () => {
+  const { read, run } = fixture();
+  read.mockResolvedValueOnce({ ...completedSplit, assets: [] })
+    .mockResolvedValueOnce({ assets: sixFiles.slice(0, 5) });
+  await expect(run(pendingSplit)).rejects.toMatchObject({ reason: 'incomplete', detail: 'manifest_count' });
+  expect(read.mock.calls.map(call => call[1])).toEqual(['status', 'result']);
+});
+
+test.each([
+  { task_id: 'imgtask_unrelated' },
+  { task_id: undefined },
+  { image_failed: undefined },
+  { image_requested: undefined },
+  { image_succeeded: undefined },
+  { media_available: false },
+  { image_succeeded: 5 },
+  { image_requested: 1 },
+  { image_failed: 1 },
+  { partial_success: true },
+  { assets: sixFiles.slice(0, 5) },
+  { assets: [...sixFiles.slice(0, 5), { ...sixFiles[5], status: 'failed' }] },
+  { status: 'failed' },
+  { image_requested: 8, image_succeeded: 8 },
+])('rejects conflicting or incomplete split results after an initial estimate %#', async patch => {
+  const { read, run } = fixture();
+  read.mockResolvedValueOnce({ ...completedSplit, ...patch });
+  await expect(run(pendingSplit)).rejects.toThrow();
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
 test('a completed receipt with zero poll delay permits one detail read but no further polling', async () => {
   const first = fixture(), second = fixture();
   const done = { ...success, poll_after_ms: 0 };

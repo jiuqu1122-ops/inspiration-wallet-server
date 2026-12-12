@@ -200,8 +200,9 @@ const layerErrors = {
 } as const;
 
 // Only fixed messages can reach the client. Never forward signed URLs or the provider response.
+type LayerFailureDetail = 'task_status' | 'asset_status' | 'declared_count' | 'changed_count' | 'manifest_count' | 'finish_reason';
 export class LayerResultError extends Error {
-  constructor(readonly reason: keyof typeof layerErrors) { super(layerErrors[reason]); }
+  constructor(readonly reason: keyof typeof layerErrors, readonly detail?: LayerFailureDetail) { super(layerErrors[reason]); }
 }
 
 type GeminiImage = { b64_json: string } | { url: string };
@@ -211,7 +212,7 @@ export function geminiLayerImages(raw: unknown, maxImages = 65): GeminiImage[] {
   // Alternative candidates are separate answers, not layers of one answer.
   const candidate = jsonRecord(candidates[0]);
   const finish = candidate.finishReason ?? candidate.finish_reason;
-  if (finish && finish !== 'STOP') throw new LayerResultError('incomplete');
+  if (finish && finish !== 'STOP') throw new LayerResultError('incomplete', 'finish_reason');
   const parts = jsonRecord(candidate.content).parts;
   if (!Array.isArray(parts)) return [];
   let totalBytes = 0;

@@ -77,6 +77,44 @@ test('reads a completed USELG media_tasks receipt once and delivers its five sig
   } finally { await mock.close(); }
 }, 20_000);
 
+test('delivers six USELG layers when a processing receipt initially requests one image', async () => {
+  const mock = await startLayerMock(0);
+  try {
+    mock.useMockAProviderKind('USELG');
+    const save = await mock.app.inject({ method: 'PUT', url: '/v1/admin/ai-models/local-layer-model/layer-routes/mock-a/split',
+      payload: { config: { enabled: true, endpoint: '/v1beta/models/mock-a-model:generateContent', adapter: 'gemini-native',
+        imageSize: '2K', creditsPerOutputImage: '12', maxMegapixels: 64, maxLayers: 6 } } });
+    expect(save.statusCode).toBe(200);
+    const clientRequestId = 'native-pending-layers-fixture-001';
+    const result = (await mock.app.inject({ method: 'POST', url: '/v1/ai/canvas-layers', payload: {
+      operation: 'split', image: mock.paths.poster, prompt: 'native-pending-layers-fixture', clientRequestId,
+      expectedCredits: '84', expectedCreditsPerOutputImage: '12',
+    } })).json();
+    expect(result).toMatchObject({ status: 'success', chargedCredits: '72.000000', imageBilling: { imageCount: 6 },
+      result: { operation: 'split', width: 2720, height: 1530, base: { asset: 0 } } });
+    expect(result.result.layers.map((layer: { asset: number }) => layer.asset)).toEqual([1, 2, 3, 4, 5]);
+    expect(result.result.assets).toHaveLength(6);
+    for (const [index, asset] of result.result.assets.entries()) {
+      const png = await mock.app.inject(new URL(asset).pathname);
+      expect(png.headers['content-type']).toBe('image/png');
+      const pixel = await sharp(png.rawPayload).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer();
+      expect(pixel[0]).toBe(index * 30);
+    }
+    expect(JSON.stringify(result)).not.toContain('signature=');
+    const read = async () => (await mock.app.inject('/v1/ai/canvas-layers/by-request/' + clientRequestId)).json();
+    expect(await read()).toEqual(result);
+    expect(await read()).toEqual(result);
+    expect(mock.upstreamCalls()).toMatchObject([{ method: 'POST' }]);
+    expect(mock.uselgReads()).toEqual(['/v1/images/tasks/imgtask_pendinglayers?view=summary',
+      '/summary/0', '/summary/1', '/summary/2', '/summary/3', '/summary/4', '/summary/5']);
+    expect((await mock.app.inject('/fixture/receipt')).json()).toMatchObject({
+      balance: '28', reservations: '0', ledger: [
+        { type: 'RESERVE', amount: '-84' }, { type: 'CHARGE', amount: '72' }, { type: 'RELEASE', amount: '12' },
+      ],
+    });
+  } finally { await mock.close(); }
+}, 20_000);
+
 test('does not download or bill an incomplete successful manifest', async () => {
   const mock = await startLayerMock(0);
   try {

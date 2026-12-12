@@ -17,12 +17,26 @@ type Options = {
   wait?: (ms: number) => Promise<unknown>;
 };
 const success = /^(?:success|succeeded|complete|completed|done|finished)$/;
-const pending = /^(?:queued|pending|processing|running|waiting|in_progress|submitted|accepted)$/;
+const pending = /^(?:queue|queued|pending|processing|dispatching|running|waiting|in_progress|submitted|accepted)$/;
 function stateOf(item: Row) {
   const state = item.status ?? item.state ?? '';
   return typeof state === 'string' ? state.trim().toLowerCase() : 'invalid';
 }
 const nativeReply = (parts: unknown[]) => ({ candidates: [{ content: { parts } }] });
+
+// Keep the log numeric even on malformed responses. Never include arbitrary
+// channel strings (in particular signed URLs or the contents of an error).
+function diagnosticCount(value: unknown) {
+  if (value == null) return -1;
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= 65 ? value : -2;
+}
+
+function confirmsSplitTotal(row: Row, id: string) {
+  const requested = row.requested_count ?? row.image_requested;
+  return (row.task_id ?? row.taskId) === id && success.test(stateOf(row))
+    && typeof requested === 'number' && requested >= 2 && requested === (row.succeeded_count ?? row.image_succeeded)
+    && (row.failed_count ?? row.image_failed) === 0 && row.media_available !== false;
+}
 
 // Only inspect documented task/result containers. In particular, usage.request_id,
 // prompts, reference images and free text are never task controls or output files.
@@ -67,7 +81,9 @@ export function isGeminiTaskAsset(url: URL, baseUrl: string, id: string) {
 
 function imagePart(entry: unknown, baseUrl: string, id: string) {
   const item = jsonRecord(entry);
-  if (item.error || item.thought || (stateOf(item) && !success.test(stateOf(item)))) throw new LayerResultError('incomplete');
+  if (item.error || item.thought || (stateOf(item) && !success.test(stateOf(item)))) {
+    throw new LayerResultError('incomplete', 'asset_status');
+  }
   const mimeType = item.mime_type ?? item.mimeType;
   const url = item.signed_url || item.download_url || item.url;
   if (typeof url === 'string' && url.startsWith('/')) {
@@ -89,6 +105,8 @@ export async function resolveGeminiLayerReply(raw: unknown, options: Options) {
   const limit = operation === 'split' ? options.maxLayers + 1 : 65;
   let id = '';
   let expectedCount: number | undefined;
+  let pendingCount: number | undefined;
+  let pendingCountChanged = false;
   let statusUrl = '';
   let resultUrl = '';
   let detailOnly = false;
@@ -106,6 +124,10 @@ export async function resolveGeminiLayerReply(raw: unknown, options: Options) {
       candidates: Array.isArray(candidates) ? candidates.length : 0, parts: Array.isArray(parts) ? parts.length : 0,
       manifest: Array.isArray(manifest) ? manifest.length : 0, pending: pending.test(state), completed: success.test(state),
       hasTaskId: Boolean(field('task_id') || field('taskId')), hasResultUrl: Boolean(field('result_url')),
+      priorRequested: diagnosticCount(expectedCount ?? pendingCount), pendingCountChanged,
+      requested: diagnosticCount(field('requested_count') ?? field('image_requested')),
+      succeeded: diagnosticCount(field('succeeded_count') ?? field('image_succeeded')),
+      failed: diagnosticCount(field('failed_count') ?? field('image_failed')),
       inlineParts: 0, fileParts: 0, textParts: 0, hiddenParts: 0,
     };
     if (Array.isArray(parts)) for (const item of parts) {
@@ -126,21 +148,40 @@ export async function resolveGeminiLayerReply(raw: unknown, options: Options) {
     const stop = rows.map(imageTaskStopPollingReason).find(Boolean);
     if (rows.some(row => row.error || row.partial_success === true || row.partialSuccess === true
       || Number(row.failed_count ?? 0) > 0 || Number(row.image_failed ?? 0) > 0)
-      || states.some(s => !pending.test(s) && !success.test(s))) throw new LayerResultError('incomplete');
+      || states.some(s => !pending.test(s) && !success.test(s))) throw new LayerResultError('incomplete', 'task_status');
     const ready = !pending.test(state);
     const images: string[] = [];
-    // A pending receipt may be the only place the channel declares the total.
-    // Its succeeded count, unlike the requested count, can still change.
+    // generateContent does not specify the number of layers. USELG can report
+    // a provisional total while generating. Only a matching successful task
+    // with all three counters can replace it. A final count stays immutable
+    // across previews, later polls and separate result reads.
+    const dynamicSplit = operation === 'split' && (options.uselg || id.startsWith('imgtask_'));
+    let declared: number | undefined;
     for (const row of rows) {
       const counts = [row.requested_count, row.image_requested];
       if (ready) counts.push(row.succeeded_count, row.image_succeeded);
       for (const count of counts) {
         if (count == null) continue;
         if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 1
-          || (expectedCount !== undefined && count !== expectedCount)) throw new LayerResultError('incomplete');
+          || (declared !== undefined && count !== declared)) throw new LayerResultError('incomplete', 'declared_count');
         if (count > limit) throw new LayerResultError('count');
-        expectedCount = count;
+        declared = count;
       }
+    }
+    if (!ready && dynamicSplit && expectedCount === undefined) {
+      if (declared !== undefined) {
+        pendingCountChanged ||= pendingCount !== undefined && pendingCount !== declared;
+        pendingCount = declared;
+      }
+    } else if (declared !== undefined) {
+      const revised = pendingCountChanged || (pendingCount !== undefined && pendingCount !== declared);
+      if ((expectedCount !== undefined && expectedCount !== declared)
+        || (revised && !rows.some(row => confirmsSplitTotal(row, id)))) {
+        throw new LayerResultError('incomplete', 'changed_count');
+      }
+      expectedCount = declared;
+      pendingCount = undefined;
+      pendingCountChanged = false;
     }
     if (ready) {
       // Prefer the complete task manifest over a preview. Never concatenate
@@ -149,10 +190,13 @@ export async function resolveGeminiLayerReply(raw: unknown, options: Options) {
       const reply = Array.isArray(manifest)
         ? nativeReply(manifest.map(item => imagePart(item, baseUrl, id))) : { candidates };
       const ordered = geminiLayerImages(reply, limit);
-      if (ordered.length >= minimum && (expectedCount === undefined || ordered.length === expectedCount)) {
+      if (pendingCountChanged && ordered.length) throw new LayerResultError('incomplete', 'changed_count');
+      const total = expectedCount ?? pendingCount;
+      if (ordered.length >= minimum && (total === undefined || ordered.length === total)) {
         for (const item of ordered) images.push('url' in item ? item.url : item.b64_json);
       } else if (ordered.length && (!id || !success.test(state) || Array.isArray(manifest))) {
-        throw new LayerResultError(expectedCount === undefined ? 'missing' : 'incomplete');
+        if (total === undefined) throw new LayerResultError('missing');
+        throw new LayerResultError('incomplete', 'manifest_count');
       }
     }
     if (!images.length) {

@@ -82,6 +82,8 @@ export async function startLayerMock(port = 4137) {
   };
   const uselgReads: string[] = [];
   const nativeTaskId = 'imgtask_fixturedemo';
+  const pendingTaskId = 'imgtask_pendinglayers';
+  const pendingTaskPath = '/v1/images/tasks/' + pendingTaskId;
   const arkLayerReads: string[] = [];
   const arkEditAssets = new Map<string, Buffer>();
   const transientArkLayerFailures = new Set<string>();
@@ -95,9 +97,11 @@ export async function startLayerMock(port = 4137) {
       uselgReads.push(target.pathname);
       if (target.pathname === '/unavailable') return new Response(null, { status: 404 });
       const taskFile = target.pathname.startsWith('/task/');
-      if (taskFile && target.searchParams.get('signature') !== 'fixture') return new Response(null, { status: 403 });
+      const summaryFile = target.pathname.startsWith('/summary/');
+      if ((taskFile || summaryFile) && target.searchParams.get('signature') !== 'fixture') return new Response(null, { status: 403 });
       const index = Number(target.pathname.split('/').at(-1));
-      const size = taskFile ? { width: 2709, height: 1504 } : { width: 2015, height: 2015 };
+      const size = summaryFile ? { width: 2720, height: 1530 }
+        : taskFile ? { width: 2709, height: 1504 } : { width: 2015, height: 2015 };
       const image = await sharp({ create: { ...size, channels: 4,
         background: { r: index * 30, g: 30, b: 80, alpha: index === 0 ? 1 : 0.5 } } }).png().toBuffer();
       return new Response(new Uint8Array(image), { headers: { 'content-type': 'image/png' } });
@@ -155,6 +159,17 @@ export async function startLayerMock(port = 4137) {
       if (new Headers(init.headers).get('authorization') !== 'Bearer fixture-only') {
         return Response.json({ error: 'missing fixture credential' }, { status: 401 });
       }
+      if (target.pathname === pendingTaskPath && target.search === '?view=summary') {
+        return Response.json({
+          task_id: pendingTaskId, status: 'success', result_url: pendingTaskPath,
+          image_requested: 6, image_succeeded: 6, image_failed: 0,
+          assets: [0, 1, 2, 3, 4, 5].map(index => ({
+            signed_url: 'https://banana-images.example.test/summary/' + index + '?signature=fixture',
+            download_url: pendingTaskPath + '/assets/' + index + '/content',
+            url: 'https://banana-images.example.test/raw/' + index,
+          })),
+        });
+      }
       if (target.pathname === '/v1/images/tasks/' + nativeTaskId && !target.search) {
         return Response.json({ image_task: {
           task_id: nativeTaskId, status: 'success', image_requested: 5, image_succeeded: 5, image_failed: 0,
@@ -184,6 +199,11 @@ export async function startLayerMock(port = 4137) {
         return Response.json({ error: 'missing fixture native credential' }, { status: 401 });
       }
       const prompt = JSON.stringify(body.contents);
+      if (prompt.includes('native-pending-layers-fixture')) {
+        return Response.json({
+          task_id: pendingTaskId, status: 'processing', image_requested: 1, image_succeeded: 0, poll_after_ms: 1000,
+        }, { status: 202 });
+      }
       if (prompt.includes('native-incomplete-fixture')) {
         return Response.json({ image_task: { status: 'success', task_id: nativeTaskId, image_succeeded: 5,
           assets: [0, 1].map(index => ({ signed_url: 'https://banana-images.example.test/task/' + index + '?signature=fixture' })),

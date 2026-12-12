@@ -526,6 +526,7 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
     console.warn('[canvas_layer_failed]', {
       clientRequestId, routeId: route.id, adapter: config.adapter,
       ...(error instanceof LayerResultError ? { layerReason: error.reason } : {}),
+      ...(error instanceof LayerResultError && error.detail ? { layerDetail: error.detail } : {}),
       ...(geminiShape ? { geminiShape } : taskIdentity()),
       stage: diagnostic.stage, code: diagnostic.code, httpStatus: diagnostic.httpStatus, causeCode: diagnostic.causeCode,
       ...(officialBeijingArk ? { arkClientRequestId, arkRequestId: arkRequestId ?? null,
