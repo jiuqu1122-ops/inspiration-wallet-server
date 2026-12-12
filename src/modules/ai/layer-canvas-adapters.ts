@@ -1,4 +1,5 @@
 import sharp, { type Sharp } from 'sharp';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { readFile } from 'node:fs/promises';
 import { getImageResult, isStoredImageResultUrl } from './image-result-store.js';
@@ -184,39 +185,69 @@ export function canvasLayerEditOutput(adapter: LayerRoute['adapter'], raw: unkno
   return decoded.success ? decoded.data : undefined;
 }
 
-function geminiLayerImages(raw: unknown, maxImages = 65): Array<{ b64_json: string }> {
+const layerErrors = {
+  incomplete: '渠道未完整返回本次拆层结果。',
+  missing: '未读到完整的底图和前景图层，请检查渠道的 Gemini 图片返回格式。',
+  invalid_file: '渠道返回的图层文件地址或图片格式无效。',
+  count: '返回的图片张数超过图层上限（底图另计）。',
+  duplicate: '渠道返回了重复的图层图片。',
+  pixels: '底图和全部图层的总像素超过任务配置上限。',
+  dimensions: '前景图层与底图的像素尺寸不一致。',
+  opaque: '前景图层没有透明区域，无法叠加。',
+  empty: '前景图层完全透明，没有可见内容。',
+} as const;
+
+// Only fixed messages can reach the client. Never forward signed URLs or the provider response.
+export class LayerResultError extends Error {
+  constructor(readonly reason: keyof typeof layerErrors) { super(layerErrors[reason]); }
+}
+
+type GeminiImage = { b64_json: string } | { url: string };
+function geminiLayerImages(raw: unknown, maxImages = 65): GeminiImage[] {
   const candidates = jsonRecord(raw).candidates;
   if (!Array.isArray(candidates)) return [];
   // Alternative candidates are separate answers, not layers of one answer.
-  const parts = jsonRecord(jsonRecord(candidates[0]).content).parts;
+  const candidate = jsonRecord(candidates[0]);
+  const finish = candidate.finishReason ?? candidate.finish_reason;
+  if (finish && finish !== 'STOP') throw new LayerResultError('incomplete');
+  const parts = jsonRecord(candidate.content).parts;
   if (!Array.isArray(parts)) return [];
   let totalBytes = 0;
-  const images: Array<{ b64_json: string }> = [];
-  for (const part of parts) {
-    const inline = jsonRecord(jsonRecord(part).inlineData ?? jsonRecord(part).inline_data);
-    const mime = inline.mimeType ?? inline.mime_type;
-    if (typeof inline.data !== 'string' || typeof mime !== 'string' || !/^image\/(?:png|jpeg|webp)$/i.test(mime)) continue;
-    if (images.length >= maxImages) throw new Error('Gemini returned more images than the configured layer limit');
-    const bytes = Buffer.byteLength(inline.data, 'base64');
+  const images: GeminiImage[] = [];
+  for (const entry of parts) {
+    const part = jsonRecord(entry);
+    if (part.thought === true) continue;
+    const inlinePart = part.inlineData ?? part.inline_data;
+    const filePart = part.fileData ?? part.file_data;
+    if (inlinePart === undefined && filePart === undefined) continue;
+    if (images.length >= maxImages) throw new LayerResultError('count');
+    const inline = jsonRecord(inlinePart);
+    const file = jsonRecord(filePart);
+    const data = typeof inline.data === 'string' ? inline.data : '';
+    const descriptor = data ? inline : file;
+    const mime = descriptor.mimeType ?? descriptor.mime_type;
+    if (mime !== undefined && (typeof mime !== 'string' || !/^image\/(?:png|jpe?g|webp)$/i.test(mime))) {
+      throw new LayerResultError('invalid_file');
+    }
+    if (!data) {
+      // Only read structured Gemini file fields. Do not follow URLs in prose.
+      const uri = file.fileUri ?? file.file_uri;
+      if (typeof uri !== 'string' || uri.length > 8192 || !/^https:\/\//i.test(uri) || isStoredImageResultUrl(uri)) {
+        throw new LayerResultError('invalid_file');
+      }
+      images.push({ url: uri });
+      continue;
+    }
+    if (/^https?:/i.test(data)) throw new LayerResultError('invalid_file');
+    const bytes = Buffer.byteLength(data, 'base64');
     totalBytes += bytes;
     if (bytes > GEMINI_LAYER_RASTER_MAX_BYTES || totalBytes > GEMINI_LAYER_INLINE_MAX_BYTES) {
       throw new Error('Gemini inline images exceed the byte limit');
     }
     // Retain the parsed base64 reference; do not copy every image into a data URI.
-    images.push({ b64_json: inline.data });
+    images.push({ b64_json: data });
   }
   return images;
-}
-
-async function decodeGeminiLayers(raw: unknown, maxLayers: number): Promise<DecodedResult> {
-  const images = geminiLayerImages(raw, maxLayers + 1);
-  if (images.length < 2 || images.length > maxLayers + 1) throw new Error('Gemini must return a background and independent foreground layers');
-  if (new Set(images.map(image => image.b64_json)).size !== images.length) throw new Error('Gemini returned duplicate images instead of independent layers');
-  const [base, ...layers] = images;
-  const dimensions = await canvasRasterDimensions(canvasRaster(await canvasResultBytes(base!.b64_json)));
-  return { operation: 'split', width: dimensions.width, height: dimensions.height, base: base!,
-    layers: layers.map((image, index) => ({ name: `图层 ${index + 1}`, image, x: 0, y: 0,
-      width: dimensions.width, height: dimensions.height, opacity: 1 })) };
 }
 
 function decodeResponse(adapter: LayerRoute['adapter'], operation: LayerMode, raw: unknown, maxLayers: number): DecodedResult {
@@ -280,20 +311,22 @@ export async function canvasResultBytes(source: string) {
 type ReadLayerAsset = (source: string) => Promise<Buffer>;
 
 async function normalizeRaster(value: Raster, remainingPixels: number, expected?: RasterSize, resize?: RasterSize,
-  readAsset?: ReadLayerAsset) {
+  readAsset?: ReadLayerAsset, requireVisible = false) {
   const source = typeof value === 'string' ? value : 'url' in value ? value.url : value.b64_json;
   const image = canvasRaster(await (readAsset ?? canvasResultBytes)(source));
   const dimensions = await canvasRasterDimensions(image);
   const originalPixels = dimensions.width * dimensions.height;
   const output = resize ?? dimensions;
   const budgetPixels = Math.max(originalPixels, output.width * output.height);
-  if (budgetPixels > remainingPixels
-    || expected && (dimensions.width !== expected.width || dimensions.height !== expected.height)) throw new Error('Invalid result dimensions or configured output budget exceeded');
+  if (budgetPixels > remainingPixels) throw new LayerResultError('pixels');
+  if (expected && (dimensions.width !== expected.width || dimensions.height !== expected.height)) throw new LayerResultError('dimensions');
   if (resize && (resize.width !== dimensions.width || resize.height !== dimensions.height)) {
     image.resize(resize.width, resize.height, { fit: 'fill' });
   }
   const bytes = await image.png().toBuffer();
-  const transparent = dimensions.alpha && !(await sharp(bytes).stats()).isOpaque;
+  const stats = dimensions.alpha ? await sharp(bytes).stats() : undefined;
+  const transparent = dimensions.alpha && !stats?.isOpaque;
+  if (requireVisible && stats?.channels.at(-1)?.max === 0) throw new LayerResultError('empty');
   return { width: output.width, height: output.height, alpha: dimensions.alpha, transparent, originalPixels, budgetPixels, bytes };
 }
 
@@ -303,8 +336,17 @@ export type ResolveSplitRaster = (index: number, decode: () => Promise<Normalize
 
 export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter' | 'maxLayers' | 'maxMegapixels'>,
   operation: LayerMode, reply: unknown, readAsset?: ReadLayerAsset, resolveSplitRaster?: ResolveSplitRaster) {
-  const decoded = config.adapter === 'gemini-native' && operation === 'split'
-    ? await decodeGeminiLayers(reply, config.maxLayers) : decodeResponse(config.adapter, operation, reply, config.maxLayers);
+  const geminiSplit = config.adapter === 'gemini-native' && operation === 'split';
+  const hashes = new Set<string>();
+  let sourceBytes = 0;
+  const readImage = async (source: string) => {
+    const bytes = await (readAsset ?? canvasResultBytes)(source);
+    sourceBytes += bytes.length;
+    if (bytes.length > GEMINI_LAYER_RASTER_MAX_BYTES || sourceBytes > GEMINI_LAYER_INLINE_MAX_BYTES) {
+      throw new Error('Gemini source images exceed the byte limit');
+    }
+    return bytes;
+  };
   let pixels = 0;
   let usedBudgetPixels = 0;
   let normalizedBytes = 0;
@@ -312,7 +354,8 @@ export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter'
   const read = async (raster: Raster, dimensions?: RasterSize, resize?: RasterSize, requireAlpha = false) => {
     const remaining = config.maxMegapixels * 1_000_000 - usedBudgetPixels;
     const decode = async () => {
-      const result = await normalizeRaster(raster, remaining, dimensions, resize, readAsset);
+      const result = await normalizeRaster(raster, remaining, dimensions, resize, geminiSplit ? readImage : readAsset,
+        geminiSplit && requireAlpha);
       if (config.adapter === 'gemini-native') {
         normalizedBytes += result.bytes.length;
         if (result.bytes.length > GEMINI_LAYER_RASTER_MAX_BYTES || normalizedBytes > GEMINI_LAYER_INLINE_MAX_BYTES) {
@@ -320,7 +363,12 @@ export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter'
         }
       }
       if (requireAlpha && (!result.alpha || config.adapter === 'gemini-native' && !result.transparent)) {
-        throw new Error('A returned layer is missing genuine transparency');
+        throw new LayerResultError('opaque');
+      }
+      if (geminiSplit) {
+        const hash = createHash('sha256').update(result.bytes).digest('hex');
+        if (hashes.has(hash)) throw new LayerResultError('duplicate');
+        hashes.add(hash);
       }
       return result;
     };
@@ -340,6 +388,24 @@ export async function decodeCanvasLayerResult(config: Pick<LayerRoute, 'adapter'
     assets.push(asset);
     return meta;
   };
+  if (geminiSplit) {
+    const images = geminiLayerImages(reply, config.maxLayers + 1);
+    if (images.length < 2) throw new LayerResultError('missing');
+    if (new Set(images.map(image => 'url' in image ? image.url : image.b64_json)).size !== images.length) {
+      throw new LayerResultError('duplicate');
+    }
+    // Decode and persist the background once, including when it is a signed URL.
+    const base = await read(images[0]!);
+    const { width, height } = base;
+    const layers = [];
+    for (const [index, raster] of images.slice(1).entries()) {
+      const image = await read(raster, base, undefined, true);
+      layers.push({ ...image, asset: index + 1, id: 'layer-' + index, name: '图层 ' + (index + 1),
+        x: 0, y: 0, order: index, opacity: 1 });
+    }
+    return { assets, pixels, structure: { operation, width, height, base: { ...base, asset: 0 }, layers } };
+  }
+  const decoded = decodeResponse(config.adapter, operation, reply, config.maxLayers);
   if (decoded.operation === 'edit') {
     const image = await read(decoded.output);
     return { assets, pixels, structure: { operation, image: { ...image, asset: 0 } } };

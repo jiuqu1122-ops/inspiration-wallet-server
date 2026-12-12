@@ -88,6 +88,16 @@ export async function startLayerMock(port = 4137) {
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, init) => {
     const target = new URL(String(url));
+    if (target.hostname === 'banana-images.example.test' && init?.method === 'GET') {
+      const headers = new Headers(init.headers);
+      if (headers.has('authorization') || headers.has('x-goog-api-key')) return new Response(null, { status: 403 });
+      uselgReads.push(target.pathname);
+      if (target.pathname === '/unavailable') return new Response(null, { status: 404 });
+      const index = Number(target.pathname.slice(1));
+      const image = await sharp({ create: { width: 2015, height: 2015, channels: 4,
+        background: { r: index * 30, g: 30, b: 80, alpha: index === 0 ? 1 : 0.5 } } }).png().toBuffer();
+      return new Response(new Uint8Array(image), { headers: { 'content-type': 'image/png' } });
+    }
     if (target.href === 'https://8.8.8.8/api/v3/models' && init?.method === 'GET') {
       return Response.json({ object: 'list', data: [{ id: 'doubao-seedream-fixture', domain: 'ImageGeneration' }] });
     }
@@ -162,6 +172,17 @@ export async function startLayerMock(port = 4137) {
         return Response.json({ error: 'missing fixture native credential' }, { status: 401 });
       }
       const prompt = JSON.stringify(body.contents);
+      if (prompt.includes('native-unavailable-fixture')) {
+        return Response.json({ candidates: [{ content: { parts: [
+          { inlineData: { mimeType: 'image/png', data: base.toString('base64') } },
+          { fileData: { mimeType: 'image/png', fileUri: 'https://banana-images.example.test/unavailable?signature=test' } },
+        ] } }] });
+      }
+      if (prompt.includes('native-files-fixture')) {
+        return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [0, 1, 2, 3, 4].map(index => ({
+          fileData: { mimeType: 'image/png', fileUri: 'https://banana-images.example.test/' + index + '?signature=test' },
+        })) } }] });
+      }
       if (prompt.includes('native-oversized-body-fixture')) {
         return Response.json({}, { headers: { 'content-length': String(64 * 1024 ** 2 + 1) } });
       }

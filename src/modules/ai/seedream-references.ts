@@ -407,6 +407,11 @@ export function prepareGenericImageDataUrlReference(source: string) {
   return prepareReference(source, 'data_url', { maximumBytes: 20 * 1024 * 1024, pngJpegOnly: true });
 }
 
+// Keep the original alpha channel. Never forward provider credentials to a signed image host.
+export async function downloadGeminiLayerBytes(source: string, signal: AbortSignal, maximumBytes: number) {
+  return (await fetchPublicReference(source, signal, maximumBytes)).bytes;
+}
+
 /** The caller must have already authorized this reference upload key. */
 export function prepareStoredCanvasReference(objectKey: string) {
   return prepareReference(objectKey, 'data_url', {

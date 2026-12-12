@@ -274,9 +274,33 @@ export function catalogProfileToChatPrice(
   return { model, billingMode: 'token', contextThresholdTokens: threshold, standard, extended };
 }
 
+type ResolutionPriceSource = 'published' | 'draft';
+
+function normalizedCreditMap(value: unknown, resolutionSource?: ResolutionPriceSource) {
+  const prices = plainObject(value);
+  if (!prices) return null;
+  const result = new Map<string, string>();
+  for (const [raw, amount] of Object.entries(prices)) {
+    const key = raw.trim().toLowerCase();
+    const price = scalarText(amount);
+    if (!key || !creditPattern.test(price)) return null;
+    const previous = result.get(key);
+    if (resolutionSource && previous !== undefined) {
+      if (resolutionSource === 'draft' && creditMicros(previous) !== creditMicros(price)) {
+        throw new Error(`Conflicting resolution prices for ${key}`);
+      }
+      // Existing charges used the exact lowercase key. Keep it regardless of JSONB key order.
+      if (raw !== key) continue;
+    }
+    result.set(key, price);
+  }
+  return result.size ? Object.fromEntries(result) : null;
+}
+
 export function catalogProfileToImagePrice(
   model: string,
   profile: CatalogPricingProfile,
+  source: ResolutionPriceSource = 'published',
 ): ImageModelCreditPrice | null {
   if (profile.billingType === 'image_flat') {
     const creditsPerRequest = scalarText(profile.creditsPerRequest);
@@ -310,13 +334,8 @@ export function catalogProfileToImagePrice(
     };
   }
   if (profile.billingType !== 'image_resolution') return null;
-  const prices = plainObject(profile.creditsPerImageByResolution);
-  if (!prices) return null;
-  const entries = Object.entries(prices)
-    .map(([resolution, amount]) => [resolution.trim().toLowerCase(), scalarText(amount)] as const);
-  if (entries.length === 0
-    || entries.some(([resolution, amount]) => !resolution || !creditPattern.test(amount))) return null;
-  const creditsByResolution = Object.fromEntries(entries);
+  const creditsByResolution = normalizedCreditMap(profile.creditsPerImageByResolution, source);
+  if (!creditsByResolution) return null;
   return {
     model,
     billingType: 'image_resolution',
@@ -331,6 +350,7 @@ export function catalogProfileToImagePrice(
 export function catalogProfileToVideoPrice(
   model: string,
   profile: CatalogPricingProfile,
+  source: ResolutionPriceSource = 'published',
 ): VideoModelCreditPrice | null {
   if (!['video_second', 'video_flat', 'video_duration', 'video_resolution_duration'].includes(profile.billingType)) return null;
   const creditsPerSecond = scalarText(profile.creditsPerSecond ?? profile.credits);
@@ -338,11 +358,10 @@ export function catalogProfileToVideoPrice(
   const normalizedMaps: Partial<Record<'creditsByDuration' | 'creditsByResolution' | 'creditsByCount' | 'creditsByInputMode' | 'referenceVideoCreditsByResolution', Record<string, string>>> = {};
   for (const key of ['creditsByDuration', 'creditsByResolution', 'creditsByCount', 'creditsByInputMode', 'referenceVideoCreditsByResolution'] as const) {
     if (profile[key] === undefined) continue;
-    const value = plainObject(profile[key]);
+    const isResolution = key === 'creditsByResolution' || key === 'referenceVideoCreditsByResolution';
+    const value = normalizedCreditMap(profile[key], isResolution ? source : undefined);
     if (!value) return null;
-    const entries = Object.entries(value).map(([name, amount]) => [name.trim().toLowerCase(), scalarText(amount)] as const);
-    if (entries.length === 0 || entries.some(([name, amount]) => !name || !creditPattern.test(amount))) return null;
-    normalizedMaps[key] = Object.fromEntries(entries);
+    normalizedMaps[key] = value;
   }
   const validSecond = creditPattern.test(creditsPerSecond);
   const validVideo = creditPattern.test(creditsPerVideo);
@@ -381,9 +400,11 @@ export function catalogProfileToVideoPrice(
   return output;
 }
 
-export function validatePricingProfile(modality: AiModality, profile: unknown): CatalogPricingProfile {
+export function validatePricingProfile(modality: AiModality, profile: unknown, source: ResolutionPriceSource = 'draft'): CatalogPricingProfile {
   const pricing = plainObject(profile);
   if (!pricing || typeof pricing.billingType !== 'string') throw new Error('Pricing profile is invalid');
+  // Normalize when writing or capturing a new quote, never reprice an already reserved snapshot.
+  let validated = pricing as CatalogPricingProfile;
   if (pricing.creditsPerOperation !== undefined) {
     if (modality !== 'image' || pricing.billingType !== 'image_flat') throw new Error('Image operation prices require image_flat billing');
     validateImageOperationCredits(pricing.creditsPerOperation);
@@ -393,9 +414,16 @@ export function validatePricingProfile(modality: AiModality, profile: unknown): 
   } else if (modality === 'chat') {
     if (!catalogProfileToChatPrice('validation', pricing as CatalogPricingProfile)) throw new Error('Chat pricing profile is invalid');
   } else if (modality === 'image') {
-    if (!catalogProfileToImagePrice('validation', pricing as CatalogPricingProfile)) throw new Error('Image pricing profile is invalid');
-  } else if (!catalogProfileToVideoPrice('validation', pricing as CatalogPricingProfile)) {
-    throw new Error('Video pricing profile is invalid');
+    const image = catalogProfileToImagePrice('validation', validated, source);
+    if (!image) throw new Error('Image pricing profile is invalid');
+    if (image.creditsByResolution) validated = { ...validated, creditsPerImageByResolution: image.creditsByResolution };
+  } else {
+    const video = catalogProfileToVideoPrice('validation', validated, source);
+    if (!video) throw new Error('Video pricing profile is invalid');
+    if (video.creditsByResolution) validated = { ...validated, creditsByResolution: video.creditsByResolution };
+    if (video.referenceVideoCreditsByResolution) {
+      validated = { ...validated, referenceVideoCreditsByResolution: video.referenceVideoCreditsByResolution };
+    }
   }
   if (pricing.creditsPerImageByResolutionQuality !== undefined) {
     const matrix = plainObject(pricing.creditsPerImageByResolutionQuality);
@@ -405,7 +433,7 @@ export function validatePricingProfile(modality: AiModality, profile: unknown): 
       if (resolution !== resolution.toLowerCase() || !qualities || Object.values(qualities).some(amount => !creditPattern.test(scalarText(amount)))) throw new Error('Invalid quality pricing');
     }
   }
-  return pricing as CatalogPricingProfile;
+  return validated;
 }
 
 const normalizedCapabilityResolutions = (capabilities: unknown) => {
@@ -463,7 +491,7 @@ export async function capturePricingSnapshot(
   try {
     profile = validatePricingCapabilities(
       model.modality as AiModality,
-      validatePricingProfile(model.modality as AiModality, pricing.currentVersion.pricing),
+      validatePricingProfile(model.modality as AiModality, pricing.currentVersion.pricing, 'published'),
       model.capabilities,
     );
   } catch (error) {
@@ -531,7 +559,7 @@ export async function capturePricingSnapshot(
             && profile.creditsPerOperation !== undefined && override.creditsPerOperation === undefined
             ? { ...override, creditsPerOperation: profile.creditsPerOperation }
             : override;
-          const validated = validatePricingProfile(model.modality as AiModality, operationAwareOverride);
+          const validated = validatePricingProfile(model.modality as AiModality, operationAwareOverride, 'published');
           if (validated.billingType === model.billingType) {
             profile = validated;
             membershipPlanId = membership?.planId;
@@ -553,7 +581,7 @@ export async function capturePricingSnapshot(
       if (fold !== null) {
         try {
           const discounted = scaleMembershipCredits(profile, fold) as CatalogPricingProfile;
-          profile = validatePricingProfile(model.modality as AiModality, discounted);
+          profile = validatePricingProfile(model.modality as AiModality, discounted, 'published');
           membershipPlanId = membership?.planId;
           membershipPlanVersionId = version?.id;
         } catch {

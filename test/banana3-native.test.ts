@@ -154,6 +154,51 @@ describe('Banana3 native protocol', () => {
       layers: [{ x: 0, y: 0, width: 16, height: 12, transparent: true }, { transparent: true }] });
   });
 
+  it('keeps mixed inline and file layers in part order, without treating text URLs as layers', async () => {
+    const base = await raster(1), front = await raster(.4), last = await raster(.2);
+    const url = 'https://images.example.test/front?signature=(abc)';
+    const read = vi.fn(async (source: string) => source === url ? front : canvasResultBytes(source));
+    const parts = [
+      { text: 'https://ignore.example.test' },
+      { thought: true, fileData: { fileUri: 'https://exclude.example.test/hypothesis' } },
+      { inline_data: { mime_type: 'image/png', data: base.toString('base64') } },
+      { file_data: { mime_type: 'image/png', file_uri: url } },
+      { inlineData: { mimeType: 'image/png', data: last.toString('base64') } },
+    ];
+    const output = await decodeCanvasLayerResult(config, 'split', { candidates: [{ content: { parts } }] }, read);
+    expect(read.mock.calls.map(([source]) => source)).toEqual([base.toString('base64'), url, last.toString('base64')]);
+    expect(output.assets).toHaveLength(3);
+    expect(output.structure).toMatchObject({ base: { asset: 0 }, layers: [{ asset: 1 }, { asset: 2 }] });
+  });
+
+  it('rejects unsafe, partial and malformed file layers before delivering any bytes', async () => {
+    const read = vi.fn(), pictures = reply(await raster(1), await raster(.4)).candidates[0]!.content.parts;
+    for (const fileUri of ['file:///tmp/out', 'http://images.example.test/out', '']) {
+      const response = { candidates: [{ content: { parts: [...pictures, { fileData: { fileUri } }] } }] };
+      await expect(decodeCanvasLayerResult(config, 'split', response, read)).rejects.toMatchObject({ reason: 'invalid_file' });
+    }
+    const truncated = { candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: pictures } }] };
+    await expect(decodeCanvasLayerResult(config, 'split', truncated, read)).rejects.toMatchObject({ reason: 'incomplete' });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('identifies repeated image content behind distinct links, invisible and opaque foregrounds', async () => {
+    const base = await raster(1), front = await raster(.4);
+    const files = { candidates: [{ content: { parts: [0, 1, 2].map(i => ({
+      fileData: { fileUri: 'https://images.example.test/' + i, mimeType: 'image/png' },
+    })) } }] };
+    await expect(decodeCanvasLayerResult(config, 'split', files, async source => source.endsWith('0') ? base : front))
+      .rejects.toMatchObject({ reason: 'duplicate' });
+    await expect(decodeCanvasLayerResult(config, 'split', reply(base, await raster(0)))).rejects.toMatchObject({ reason: 'empty' });
+    await expect(decodeCanvasLayerResult(config, 'split', reply(base, await raster(1, 16, 30)))).rejects.toMatchObject({ reason: 'opaque' });
+    await expect(decodeCanvasLayerResult(config, 'split', reply(base, await raster(.5, 12)))).rejects.toMatchObject({ reason: 'dimensions' });
+    await expect(decodeCanvasLayerResult({ ...config, maxLayers: 1 }, 'split', files)).rejects.toMatchObject({ reason: 'count' });
+    const square = (alpha: number) => sharp({ create: { width: 800, height: 800, channels: 4,
+      background: { r: 30, g: 60, b: 90, alpha } } }).png().toBuffer();
+    await expect(decodeCanvasLayerResult(config, 'split', reply(await square(1), await square(.5))))
+      .rejects.toMatchObject({ reason: 'pixels' });
+  });
+
   it('rejects collages, alternative answers, duplicate rasters, opaque or differently sized layers', async () => {
     const base = await raster(1), front = await raster(.4);
     for (const response of [reply(base), { candidates: [...reply(base).candidates, ...reply(front).candidates] },

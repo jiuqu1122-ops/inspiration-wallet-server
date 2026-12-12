@@ -5,20 +5,20 @@ import { decryptProviderSecrets, type ProviderSecrets } from '../../lib/provider
 import { assertPublicProviderUrl } from '../providers/url.js';
 import { storageService } from '../storage/service.js';
 import { createImageResultFromResponse, isStoredImageResultUrl } from './image-result-store.js';
-import { GEMINI_NATIVE_RESPONSE_MAX_BYTES } from './gemini-native-limits.js';
+import { GEMINI_LAYER_RASTER_MAX_BYTES, GEMINI_NATIVE_RESPONSE_MAX_BYTES } from './gemini-native-limits.js';
 import { bigmodelRequest, configuredImageTaskEnvelope, imageTaskResultContent, providerRequest, resolveImageAdapterResponse,
   persistGeneratedImageResultsAndScheduleMirrors } from './image-service.js';
 import { normalizeImageTaskExecutionConfig } from './image-execution.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
 import { jsonRecord, layerCandidates, type LayerRoute } from './layer-canvas-config.js';
 import { canvasLayerEditOutput, canvasResultBytes, canvasSourceDimensions, decodeCanvasLayerResult, layerUpstreamBody,
-  prepareArkInlineJpeg, type CanvasLayerInput } from './layer-canvas-adapters.js';
+  LayerResultError, prepareArkInlineJpeg, type CanvasLayerInput } from './layer-canvas-adapters.js';
 import { CloudAiError, releaseCredits, reserveCredits, settleCredits } from './service.js';
 import { creditDecimal, serializeCredit } from '../wallets/credit-amount.js';
 import { toInputJson } from './pricing-center.js';
 import { authorizeReferenceObject, ReferenceUploadError } from './reference-upload-service.js';
 import { ARK_CANVAS_ASSET_MAX_MS, ARK_CANVAS_CONNECT_TIMEOUT_MS, createArkCanvasTransfer, downloadArkCanvasResultBytes,
-  isRetryableArkCanvasResultDownload, prepareStoredCanvasReference } from './seedream-references.js';
+  downloadGeminiLayerBytes, isRetryableArkCanvasResultDownload, prepareStoredCanvasReference } from './seedream-references.js';
 import { createArkSubmitDiagnostics } from './ark-submit-diagnostics.js';
 import { openArkLayerOutputCheckpoint, sealArkLayerOutputCheckpoint } from './ark-layer-output-checkpoint.js';
 import { ArkResultRange } from './ark-result-range.js';
@@ -468,11 +468,19 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
       return getCanvasLayerRequest(prisma, userId, clientRequestId);
     }
     arkReader = officialBeijingArk ? arkLayerResultReader(clientRequestId, arkRequestId) : undefined;
+    let geminiDeadline: AbortSignal | undefined;
     stage = 'canvas_layer_decode';
     const decoded = await decodeCanvasLayerResult(config, operation, reply, async assetSource => {
       const remote = operation === 'edit' ? /^(?:https?:\/\/|\/(?!\/))/i.test(assetSource) : /^https:\/\//i.test(assetSource);
       if (!remote || isStoredImageResultUrl(assetSource)) return canvasResultBytes(assetSource);
       stage = 'canvas_layer_download';
+      if (config.adapter === 'gemini-native' && operation === 'split') {
+        geminiDeadline ??= AbortSignal.timeout(180_000);
+        const bytes = await downloadGeminiLayerBytes(assetSource, AbortSignal.any([geminiDeadline, AbortSignal.timeout(45_000)]),
+          GEMINI_LAYER_RASTER_MAX_BYTES);
+        stage = 'canvas_layer_decode';
+        return bytes;
+      }
       const asset = operation === 'edit'
         ? await readLayerEditAsset(provider, secrets, assetSource, officialBeijingArk ? ARK_CANVAS_ASSET_MAX_MS : 45_000) : assetSource;
       const bytes = arkReader && /^https:\/\//i.test(asset) ? await arkReader.read(asset) : await canvasResultBytes(asset);
@@ -498,6 +506,7 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
     const responseTimeoutPhase = error instanceof Error ? jsonRecord(error.cause).phase : undefined;
     console.warn('[canvas_layer_failed]', {
       clientRequestId, routeId: route.id, adapter: config.adapter,
+      ...(error instanceof LayerResultError ? { layerReason: error.reason } : {}),
       ...taskIdentity(), stage: diagnostic.stage, code: diagnostic.code, httpStatus: diagnostic.httpStatus, causeCode: diagnostic.causeCode,
       ...(officialBeijingArk ? { arkClientRequestId, arkRequestId: arkRequestId ?? null,
         arkImageTransport: arkImageTransport ?? null, arkImagePayloadBytes: arkImagePayloadBytes ?? null,
@@ -516,6 +525,7 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
         arkErrorCode: diagnostic.ark?.code ?? null, arkErrorParameter: diagnostic.ark?.parameter ?? null } : {}),
       upstreamResponseStatus: upstreamResponseStatus ?? null, elapsedMs: Math.round(performance.now() - processingStartedAt) });
     let message: string = stageMessages[stage];
+    if (config.adapter === 'gemini-native' && error instanceof LayerResultError) message = error.message;
     if (config.adapter === 'gemini-native' && diagnostic.code === 'IMAGE_SIZE_LIMIT') {
       message = stage === 'canvas_layer_submit' ? 'Gemini 返回的响应超过 64 MiB 接收上限。'
         : 'Gemini 返回的图层超过单张 20 MiB 或累计 40 MiB 图片上限。';

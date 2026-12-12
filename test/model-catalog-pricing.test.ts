@@ -14,6 +14,7 @@ import {
 import {
   buildClientPricingProjection,
   catalogProfileToImagePrice,
+  catalogProfileToVideoPrice,
   calculateSnapshotCharge,
   capturePricingSnapshot,
   estimateSnapshotCredits,
@@ -577,6 +578,66 @@ describe('versioned server-side pricing', () => {
     expect(routeB.route).toBe('route-b');
   });
 
+  it('quotes existing mixed-case resolution prices exactly as the image catalog displays them', async () => {
+    const prices = { '2k': '10', ' 4K ': '20', '8K': '50' };
+    const pricing = { billingType: 'image_resolution', creditsPerImageByResolution: prices };
+    const model = {
+      id: 'model-1', canonicalModelKey: 'nano-banana-3', modality: 'image', billingType: 'image_resolution',
+      capabilities: { supportedResolutions: ['2K', '4K', '8K'] },
+    };
+    const prisma = {
+      aiModelPricing: { findUnique: async () => ({ currentVersion: { id: 'v1', version: 1, pricing } }) },
+    } as unknown as PrismaClient;
+    const catalog = catalogProfileToImagePrice(model.canonicalModelKey, pricing);
+    expect(catalog?.creditsByResolution).toEqual({ '2k': '10', '4k': '20', '8k': '50' });
+    for (const [resolution, amount] of [['4k', '20'], ['8k', '50']] as const) {
+      const quote = await capturePricingSnapshot(prisma, model, null, { resolution, count: 2 });
+      expect(quote.pricing.creditsPerImageByResolution).toEqual(catalog?.creditsByResolution);
+      expect(estimateSnapshotCredits(quote)).toBe((Number(amount) * 2).toFixed(6));
+      expect(calculateSnapshotCharge(quote, { generatedCount: 1 }).totalCredits).toBe(`${amount}.000000`);
+    }
+    // A pre-upgrade request may already have reserved the previous 2K fallback rate.
+    expect(pricing.creditsPerImageByResolution).toEqual({ '2k': '10', ' 4K ': '20', '8K': '50' });
+    expect(calculateSnapshotCharge(snapshot('image', pricing, { resolution: '4k' })).totalCredits).toBe('10.000000');
+  });
+
+  it('keeps the exact legacy key regardless of order but blocks conflicting new prices before persistence', async () => {
+    const upsert = vi.fn();
+    const prisma = {
+      aiModel: { findUnique: async () => ({ id: 'model-1', modality: 'image' }) },
+      aiModelPricing: { upsert },
+    } as unknown as PrismaClient;
+    for (const prices of [{ '8K': '60', '8k': '50' }, { '8k': '50', '8K': '60' }]) {
+      const pricing = { billingType: 'image_resolution', creditsPerImageByResolution: prices };
+      expect(catalogProfileToImagePrice('banana3', pricing)?.creditsByResolution).toEqual({ '8k': '50' });
+      expect(validatePricingProfile('image', pricing, 'published').creditsPerImageByResolution).toEqual({ '8k': '50' });
+      await expect(setPendingPrice(prisma, 'banana3', pricing)).rejects.toThrow(/Conflicting resolution prices for 8k/);
+    }
+    expect(upsert).not.toHaveBeenCalled();
+    await setPendingPrice(prisma, 'banana3', {
+      billingType: 'image_resolution', creditsPerImageByResolution: { ' 8K ': '50.000000', '8k': '50', '4K': '0' },
+    });
+    expect(upsert).toHaveBeenCalledWith(expect.objectContaining({
+      update: { pendingPrice: { billingType: 'image_resolution', creditsPerImageByResolution: { '8k': '50', '4k': '0' } } },
+    }));
+  });
+
+  it('uses the same resolution keys for video output and reference charges', () => {
+    const profile = {
+      billingType: 'video_resolution_duration',
+      creditsByResolution: { ' 720P': '2' },
+      referenceVideoCreditsByResolution: { '1080P ': '3' },
+    };
+    const validated = validatePricingProfile('video', profile, 'published');
+    expect(catalogProfileToVideoPrice('video', profile)).toMatchObject(validated);
+    expect(calculateSnapshotCharge(snapshot('video', validated, {
+      resolution: '720p', duration: 5, referenceVideoResolution: '1080p', referenceVideoSeconds: 2,
+    })).totalCredits).toBe('16.000000');
+    expect(() => validatePricingProfile('video', {
+      ...profile, referenceVideoCreditsByResolution: { '1080P': '1.000001', '1080p': '1' },
+    })).toThrow(/Conflicting resolution prices for 1080p/);
+  });
+
   it('keeps Pending separate until Publish creates the next immutable version', async () => {
     const upsert = vi.fn(async (input: unknown) => input);
     const pendingPrisma = {
@@ -585,7 +646,7 @@ describe('versioned server-side pricing', () => {
     } as unknown as PrismaClient;
     const pending = {
       billingType: 'image_resolution',
-      creditsPerImageByResolution: { '2k': '18', '4k': '22' },
+      creditsPerImageByResolution: { '2k': '18', '4K': '22' },
     };
     await setPendingPrice(pendingPrisma, 'nano-banana-pro', pending);
     expect(upsert).toHaveBeenCalledOnce();
@@ -621,6 +682,7 @@ describe('versioned server-side pricing', () => {
     } as unknown as PrismaClient;
     const published = await publishPendingPrice(publishPrisma, 'nano-banana-pro', 'admin-test');
     expect(published.version).toBe(11);
+    expect(published.pricing).toEqual({ billingType: 'image_resolution', creditsPerImageByResolution: { '2k': '18', '4k': '22' } });
     expect(createVersion).toHaveBeenCalledWith(expect.objectContaining({
       data: expect.objectContaining({ source: 'ADMIN_PUBLISH', publishedBy: 'admin-test' }),
     }));
