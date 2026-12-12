@@ -14,13 +14,33 @@ function fixture() {
   const read = vi.fn(async (_url: string, _stage: string, _timeout: number): Promise<unknown> => {
     throw new Error('Unexpected request');
   });
-  const onShape = vi.fn(), onTaskId = vi.fn(async (_id: string) => {});
+  const onShape = vi.fn(), onTaskId = vi.fn(async (_id: string) => {}), onAssetFallbacks = vi.fn();
   const run = (input: unknown) => resolveGeminiLayerReply(input, {
     baseUrl, uselg: true, operation: 'split', maxLayers: 6, deadline: Date.now() + 60_000,
-    onTaskId, onShape, read, wait: async () => {},
+    onTaskId, onShape, onAssetFallbacks, read, wait: async () => {},
   }).then(reply => geminiLayerImages(reply));
-  return { read, onShape, onTaskId, run };
+  return { read, onShape, onTaskId, onAssetFallbacks, run };
 }
+
+test('keeps only verified download aliases for the same task, separate from ordered images and diagnostics', async () => {
+  const { run, onShape, onAssetFallbacks } = fixture();
+  const file = task + '/assets/variant-0.png?download=1';
+  const backup = baseUrl + file;
+  await expect(run({ ...success, assets: [
+    { signed_url: base, download_url: file, url: backup },
+    { signed_url: front, download_url: '/v1/images/tasks/another/assets/0.png', url: 'https://other.example.test' + file },
+  ] })).resolves.toEqual([{ url: base }, { url: front }]);
+  expect(onAssetFallbacks.mock.calls).toEqual([[base, [backup]]]);
+  expect(JSON.stringify(onShape.mock.calls)).not.toMatch(/private|variant|download/);
+});
+
+test.each(['a.png%2fother', 'a.svg', 'a.png/path', 'a.jpg#fragment', '../admin'])(
+  'ignores unsafe task aliases ending in %s', async suffix => {
+    const { run, onAssetFallbacks } = fixture();
+    await run({ ...success, assets: [assets[0], { signed_url: front, download_url: task + '/assets/' + suffix }] });
+    expect(onAssetFallbacks).not.toHaveBeenCalled();
+  },
+);
 
 test('consumes a single nested manifest in array order without appending previews or URL aliases', async () => {
   const { read, onShape, onTaskId, run } = fixture();

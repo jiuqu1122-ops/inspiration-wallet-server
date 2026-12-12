@@ -113,8 +113,11 @@ function validatedArkResultBytes(bytes: Buffer, header: string) {
   return { bytes, mime };
 }
 
-async function readImageResponse(response: Response, maximumBytes = REFERENCE_UPLOAD_MAX_BYTES, arkResult = false,
+type ImageDownload = 'reference' | 'ark-result' | 'gemini-layer';
+
+async function readImageResponse(response: Response, maximumBytes = REFERENCE_UPLOAD_MAX_BYTES, kind: ImageDownload = 'reference',
   onProgress?: ArkProgress) {
+  const arkResult = kind === 'ark-result';
   const length = Number(response.headers.get('content-length') || 0);
   const tooLarge = () => arkResult
     ? new ReferenceUploadError('Ark result exceeds the size limit', 'ark_result_too_large', 413)
@@ -138,11 +141,18 @@ async function readImageResponse(response: Response, maximumBytes = REFERENCE_UP
       chunks.push(Buffer.from(value));
     }
     complete = true;
-    if ((arkResult && (size === 0 || response.status === 206))
+    if ((kind !== 'reference' && (size === 0 || response.status === 206))
       || (length > 0 && !response.headers.get('content-encoding') && length !== size)) {
       throw incomplete();
     }
     const bytes = Buffer.concat(chunks);
+    if (kind === 'gemini-layer') {
+      // Some signed CDN responses label PNG layers as another type. Decode
+      // the bounded bytes before accepting them. Never serve the upstream MIME.
+      const image = await validatedImage(bytes, '', maximumBytes);
+      if (image.mime === imageMime.gif) throw new ReferenceUploadError('Unsupported Gemini layer format');
+      return image;
+    }
     const mime = response.headers.get('content-type') || '';
     return arkResult ? validatedArkResultBytes(bytes, mime) : validatedImage(bytes, mime, maximumBytes);
   } finally {
@@ -151,8 +161,9 @@ async function readImageResponse(response: Response, maximumBytes = REFERENCE_UP
   }
 }
 
-async function fetchPublicReference(source: string, signal: AbortSignal, maximumBytes = REFERENCE_UPLOAD_MAX_BYTES, arkResult = false,
+async function fetchPublicReference(source: string, signal: AbortSignal, maximumBytes = REFERENCE_UPLOAD_MAX_BYTES, kind: ImageDownload = 'reference',
   onProgress?: ArkProgress, range?: ArkResultRange, selectPeer?: (addresses: LookupAddress[], hostname: string) => LookupAddress) {
+  const arkResult = kind === 'ark-result';
   let current = publicReferenceUrl(source);
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
     const hostname = current.hostname.replace(/^\[|\]$/g, '');
@@ -203,6 +214,9 @@ async function fetchPublicReference(source: string, signal: AbortSignal, maximum
         if (arkResult) {
           throw new ReferenceUploadError(`Ark result download returned HTTP ${response.status}`, 'ark_result_http', response.status);
         }
+        if (kind === 'gemini-layer') {
+          throw new ReferenceUploadError('Gemini layer download failed', 'gemini_layer_http', response.status);
+        }
         throw new ReferenceUploadError(`Reference image download returned HTTP ${response.status}`);
       }
       if (range) {
@@ -210,7 +224,7 @@ async function fetchPublicReference(source: string, signal: AbortSignal, maximum
           size => onProgress?.('reading_body', size, response.status));
         if (bytes) return validatedArkResultBytes(bytes, response.headers.get('content-type') ?? '');
       }
-      return await readImageResponse(response, maximumBytes, arkResult, onProgress);
+      return await readImageResponse(response, maximumBytes, kind, onProgress);
     } finally {
       await dispatcher.destroy();
     }
@@ -250,7 +264,7 @@ export async function downloadArkCanvasResultBytes(source: string, signal?: Abor
   };
   try {
     combined.throwIfAborted();
-    const fetchImage = fetchPublicReference(source, combined, ARK_RESULT_MAX_BYTES, true, onProgress, range, (addresses, hostname) => {
+    const fetchImage = fetchPublicReference(source, combined, ARK_RESULT_MAX_BYTES, 'ark-result', onProgress, range, (addresses, hostname) => {
       // Only choose among addresses validated for this hostname on this attempt.
       const preferArkPeer = split && hostname === arkSplitDownloadHost;
       const candidates = preferArkPeer ? orderArkSplitPeers(addresses) : addresses;
@@ -409,7 +423,7 @@ export function prepareGenericImageDataUrlReference(source: string) {
 
 // Keep the original alpha channel. Never forward provider credentials to a signed image host.
 export async function downloadGeminiLayerBytes(source: string, signal: AbortSignal, maximumBytes: number) {
-  return (await fetchPublicReference(source, signal, maximumBytes)).bytes;
+  return (await fetchPublicReference(source, signal, maximumBytes, 'gemini-layer')).bytes;
 }
 
 /** The caller must have already authorized this reference upload key. */

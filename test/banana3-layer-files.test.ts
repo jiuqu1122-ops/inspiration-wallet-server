@@ -1,11 +1,31 @@
 import { expect, test, vi } from 'vitest';
 import sharp from 'sharp';
 import { startLayerMock } from './fixtures/layer-canvas-mock.js';
+import { downloadGeminiLayerBytes, prepareGenericImageDataUrlReference } from '../src/modules/ai/seedream-references.js';
 
 vi.mock('node:dns/promises', async importOriginal => ({
   ...await importOriginal<typeof import('node:dns/promises')>(),
   lookup: vi.fn(async () => [{ address: '1.1.1.1', family: 4 }]),
 }));
+
+test('only Gemini result downloads accept mislabeled, fully decoded rasters', async () => {
+  const url = 'https://banana-images.example.test/signed.png';
+  const png = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#00ff0088' } }).png().toBuffer();
+  const read = (limit = 1024) => downloadGeminiLayerBytes(url, AbortSignal.timeout(2000), limit);
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () =>
+    new Response(new Uint8Array(png), { headers: { 'content-type': 'image/jpeg' } }));
+  try {
+    await expect(read()).resolves.toEqual(png);
+    await expect(prepareGenericImageDataUrlReference(url)).rejects.toThrow(/MIME type/);
+    await expect(read(10)).rejects.toThrow(/exceeds/);
+    fetch.mockResolvedValueOnce(new Response('<html>sign in</html>', { headers: { 'content-type': 'image/png' } }));
+    await expect(read()).rejects.toThrow(/invalid/);
+    fetch.mockResolvedValueOnce(new Response(new Uint8Array(png), { status: 206 }));
+    await expect(read()).rejects.toThrow(/incomplete/);
+    fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    await expect(read()).rejects.toMatchObject({ statusCode: 403 });
+  } finally { fetch.mockRestore(); }
+});
 
 test('delivers 5 signed Gemini files once, charging for 5 of 7 reserved images', async () => {
   const mock = await startLayerMock(0);
@@ -77,7 +97,7 @@ test('reads a completed USELG media_tasks receipt once and delivers its five sig
   } finally { await mock.close(); }
 }, 20_000);
 
-test('delivers six USELG layers when a processing receipt initially requests one image', async () => {
+test('delivers six USELG layers despite a provisional count of one, mislabeled PNGs and an expired signed URL', async () => {
   const mock = await startLayerMock(0);
   try {
     mock.useMockAProviderKind('USELG');
@@ -106,7 +126,9 @@ test('delivers six USELG layers when a processing receipt initially requests one
     expect(await read()).toEqual(result);
     expect(mock.upstreamCalls()).toMatchObject([{ method: 'POST' }]);
     expect(mock.uselgReads()).toEqual(['/v1/images/tasks/imgtask_pendinglayers?view=summary',
-      '/summary/0', '/summary/1', '/summary/2', '/summary/3', '/summary/4', '/summary/5']);
+      '/summary/0', '/summary/1', '/summary/2', '/summary/3',
+      '/v1/images/tasks/imgtask_pendinglayers/assets/result-3.png?download=1',
+      '/v1/images/tasks/imgtask_pendinglayers/assets/result-3.png', '/summary/4', '/summary/5']);
     expect((await mock.app.inject('/fixture/receipt')).json()).toMatchObject({
       balance: '28', reservations: '0', ledger: [
         { type: 'RESERVE', amount: '-84' }, { type: 'CHARGE', amount: '72' }, { type: 'RELEASE', amount: '12' },

@@ -14,6 +14,7 @@ type Options = {
   read: ImageTaskPollOptions['read'];
   onTaskId: (id: string) => Promise<void>;
   onShape: (shape: Record<string, number | boolean>) => void;
+  onAssetFallbacks?: (source: string, urls: string[]) => void;
   wait?: (ms: number) => Promise<unknown>;
 };
 const success = /^(?:success|succeeded|complete|completed|done|finished)$/;
@@ -75,8 +76,22 @@ function taskPath(value: unknown, baseUrl: string, id: string, result: boolean) 
 export function isGeminiTaskAsset(url: URL, baseUrl: string, id: string) {
   if (!id || url.username || url.password || url.hash) return false;
   const prefix = new URL(providerEndpoint(baseUrl, '/v1/images/tasks/' + encodeURIComponent(id) + '/assets/'));
-  return url.origin === prefix.origin && url.pathname.startsWith(prefix.pathname)
-    && /^[a-zA-Z0-9_-]+(?:\/content)?$/.test(url.pathname.slice(prefix.pathname.length));
+  return url.protocol === 'https:' && url.origin === prefix.origin && url.pathname.startsWith(prefix.pathname)
+    && /^[a-zA-Z0-9_-]+(?:\.(?:png|webp|jpe?g)|\/content)?$/i.test(url.pathname.slice(prefix.pathname.length));
+}
+
+// A signed CDN URL and the task's authenticated download endpoints refer to
+// one asset. Keep the latter out of the layer list, logs and stored receipts.
+function taskAssetFallbacks(entry: unknown, primary: string, baseUrl: string, id: string) {
+  const item = jsonRecord(entry);
+  const urls = new Set<string>();
+  for (const value of [item.download_url, item.url]) {
+    if (typeof value !== 'string' || !value || value.length > 8192
+      || !/^(?:https:\/\/|\/(?!\/))/i.test(value) || !URL.canParse(value, baseUrl)) continue;
+    const target = new URL(value, baseUrl);
+    if (target.href !== primary && isGeminiTaskAsset(target, baseUrl, id)) urls.add(target.href);
+  }
+  return [...urls];
 }
 
 function imagePart(entry: unknown, baseUrl: string, id: string) {
@@ -193,7 +208,13 @@ export async function resolveGeminiLayerReply(raw: unknown, options: Options) {
       if (pendingCountChanged && ordered.length) throw new LayerResultError('incomplete', 'changed_count');
       const total = expectedCount ?? pendingCount;
       if (ordered.length >= minimum && (total === undefined || ordered.length === total)) {
-        for (const item of ordered) images.push('url' in item ? item.url : item.b64_json);
+        for (const [index, item] of ordered.entries()) {
+          images.push('url' in item ? item.url : item.b64_json);
+          if (operation === 'split' && id && Array.isArray(manifest) && 'url' in item) {
+            const urls = taskAssetFallbacks(manifest[index], item.url, baseUrl, id);
+            if (urls.length) options.onAssetFallbacks?.(item.url, urls);
+          }
+        }
       } else if (ordered.length && (!id || !success.test(state) || Array.isArray(manifest))) {
         if (total === undefined) throw new LayerResultError('missing');
         throw new LayerResultError('incomplete', 'manifest_count');

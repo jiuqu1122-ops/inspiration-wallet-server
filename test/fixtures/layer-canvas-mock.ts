@@ -100,11 +100,13 @@ export async function startLayerMock(port = 4137) {
       const summaryFile = target.pathname.startsWith('/summary/');
       if ((taskFile || summaryFile) && target.searchParams.get('signature') !== 'fixture') return new Response(null, { status: 403 });
       const index = Number(target.pathname.split('/').at(-1));
+      if (summaryFile && index === 3) return new Response(null, { status: 403 });
       const size = summaryFile ? { width: 2720, height: 1530 }
         : taskFile ? { width: 2709, height: 1504 } : { width: 2015, height: 2015 };
       const image = await sharp({ create: { ...size, channels: 4,
         background: { r: index * 30, g: 30, b: 80, alpha: index === 0 ? 1 : 0.5 } } }).png().toBuffer();
-      return new Response(new Uint8Array(image), { headers: { 'content-type': 'image/png' } });
+      // The CDN can label a valid PNG as JPEG, even for a transparent foreground.
+      return new Response(new Uint8Array(image), { headers: { 'content-type': summaryFile ? 'image/jpeg' : 'image/png' } });
     }
     if (target.href === 'https://8.8.8.8/api/v3/models' && init?.method === 'GET') {
       return Response.json({ object: 'list', data: [{ id: 'doubao-seedream-fixture', domain: 'ImageGeneration' }] });
@@ -165,10 +167,16 @@ export async function startLayerMock(port = 4137) {
           image_requested: 6, image_succeeded: 6, image_failed: 0,
           assets: [0, 1, 2, 3, 4, 5].map(index => ({
             signed_url: 'https://banana-images.example.test/summary/' + index + '?signature=fixture',
-            download_url: pendingTaskPath + '/assets/' + index + '/content',
-            url: 'https://banana-images.example.test/raw/' + index,
+            download_url: pendingTaskPath + '/assets/result-' + index + '.png?download=1',
+            url: pendingTaskPath + '/assets/result-' + index + '.png',
           })),
         });
+      }
+      if (target.pathname === pendingTaskPath + '/assets/result-3.png') {
+        if (target.search) return new Response(null, { status: 503 });
+        const image = await sharp({ create: { width: 2720, height: 1530, channels: 4,
+          background: { r: 90, g: 30, b: 80, alpha: 0.5 } } }).png().toBuffer();
+        return new Response(new Uint8Array(image), { headers: { 'content-type': 'image/png' } });
       }
       if (target.pathname === '/v1/images/tasks/' + nativeTaskId && !target.search) {
         return Response.json({ image_task: {

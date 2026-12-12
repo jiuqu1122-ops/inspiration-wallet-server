@@ -455,10 +455,12 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
         data: { status: 'PROCESSING', result: { ...journal, upstreamTaskId } },
       });
     };
+    const geminiFallbacks = new Map<string, string[]>();
     // Reserve time for downloads, validation and settlement before stale-request recovery.
     const reply = config.adapter === 'gemini-native' ? await resolveGeminiLayerReply(upstream, {
       baseUrl: provider.baseUrl, uselg: provider.kind === 'USELG', operation, maxLayers: config.maxLayers,
       deadline: Date.now() + 10 * 60_000 - (performance.now() - processingStartedAt),
+      onAssetFallbacks: (source, urls) => geminiFallbacks.set(source, urls),
       onTaskId: rememberTask, onShape: shape => {
         geminiShape = shape;
         stage = 'canvas_layer_decode';
@@ -492,13 +494,21 @@ export async function submitCanvasLayerRequest(prisma: PrismaClient, userId: str
       stage = 'canvas_layer_download';
       if (config.adapter === 'gemini-native' && operation === 'split') {
         geminiDeadline ??= Date.now() + 180_000;
-        const remaining = Math.min(45_000, geminiDeadline - Date.now());
-        if (remaining <= 0) throw new Error('Gemini layer download timed out');
-        const bytes = isGeminiTaskAsset(new URL(assetSource), provider.baseUrl, upstreamTaskId)
-          ? await canvasResultBytes(await readLayerEditAsset(provider, secrets, assetSource, remaining))
-          : await downloadGeminiLayerBytes(assetSource, AbortSignal.timeout(remaining), GEMINI_LAYER_RASTER_MAX_BYTES);
-        stage = 'canvas_layer_decode';
-        return bytes;
+        const sources = [assetSource, ...geminiFallbacks.get(assetSource) ?? []];
+        for (const [attempt, source] of sources.entries()) {
+          const remaining = Math.min(45_000, geminiDeadline - Date.now());
+          if (remaining <= 0) throw new Error('Gemini layer download timed out');
+          try {
+            const bytes = isGeminiTaskAsset(new URL(source), provider.baseUrl, upstreamTaskId)
+              ? await canvasResultBytes(await readLayerEditAsset(provider, secrets, source, remaining))
+              : await downloadGeminiLayerBytes(source, AbortSignal.timeout(remaining), GEMINI_LAYER_RASTER_MAX_BYTES);
+            stage = 'canvas_layer_decode';
+            return bytes;
+          } catch (error) {
+            if (attempt === sources.length - 1) throw error;
+          }
+        }
+        throw new Error('Gemini layer download failed');
       }
       const asset = operation === 'edit'
         ? await readLayerEditAsset(provider, secrets, assetSource, officialBeijingArk ? ARK_CANVAS_ASSET_MAX_MS : 45_000) : assetSource;
