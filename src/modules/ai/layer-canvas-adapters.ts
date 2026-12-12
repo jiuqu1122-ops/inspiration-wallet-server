@@ -188,6 +188,8 @@ export function canvasLayerEditOutput(adapter: LayerRoute['adapter'], raw: unkno
 const layerErrors = {
   incomplete: '渠道未完整返回本次拆层结果。',
   missing: '未读到完整的底图和前景图层，请检查渠道的 Gemini 图片返回格式。',
+  task_incomplete: '渠道已受理图片任务，但未能取回完整的图片清单。',
+  task_mismatch: '渠道返回的任务标识或查询地址与本次图片任务不符。',
   invalid_file: '渠道返回的图层文件地址或图片格式无效。',
   count: '返回的图片张数超过图层上限（底图另计）。',
   duplicate: '渠道返回了重复的图层图片。',
@@ -203,7 +205,7 @@ export class LayerResultError extends Error {
 }
 
 type GeminiImage = { b64_json: string } | { url: string };
-function geminiLayerImages(raw: unknown, maxImages = 65): GeminiImage[] {
+export function geminiLayerImages(raw: unknown, maxImages = 65): GeminiImage[] {
   const candidates = jsonRecord(raw).candidates;
   if (!Array.isArray(candidates)) return [];
   // Alternative candidates are separate answers, not layers of one answer.
