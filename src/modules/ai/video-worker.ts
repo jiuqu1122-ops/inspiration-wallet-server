@@ -374,18 +374,29 @@ export async function processVideoTask(prisma: PrismaClient, task: ClaimedTask) 
   }
 }
 
+export async function findVideoSettlementCandidate(prisma: PrismaClient) {
+  // Parent statuses are disjoint. Since task.status is NOT NULL, every
+  // historical failure also has a FAILED legacy task. Keep the global LIMIT.
+  const [request] = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT candidates.id FROM (
+      SELECT a.id, a."createdAt" FROM "AiRequest" a
+      WHERE a.capability = 'VIDEO' AND a.status IN ('RESERVED', 'PROCESSING')
+        AND EXISTS (SELECT 1 FROM "AiVideoTask" t WHERE t."requestId" = a.id)
+        AND NOT EXISTS (SELECT 1 FROM "AiVideoTask" t WHERE t."requestId" = a.id
+                        AND t.status NOT IN ('SUCCEEDED', 'FAILED'))
+      UNION ALL
+      SELECT a.id, a."createdAt" FROM "AiRequest" a
+      WHERE a.capability = 'VIDEO' AND a.status = 'SUCCEEDED'
+        AND a."videoDispatch" IS NULL AND a."chargedCredits" > 0
+        AND EXISTS (SELECT 1 FROM "AiVideoTask" t WHERE t."requestId" = a.id
+                    AND t.id LIKE 'video-legacy-%' AND t.status = 'FAILED')
+        AND NOT EXISTS (SELECT 1 FROM "AiVideoTask" t WHERE t."requestId" = a.id
+                        AND t.status <> 'FAILED')
+    ) candidates ORDER BY candidates."createdAt" ASC LIMIT 1`;
+  return request ?? null;
+}
+
 export async function recoverVideoSettlement(prisma: PrismaClient) {
-  const request = await prisma.aiRequest.findFirst({
-    where: {
-      capability: 'VIDEO',
-      OR: [
-        { status: { in: ['RESERVED', 'PROCESSING'] }, videoTasks: { some: {}, every: { status: { in: ['SUCCEEDED', 'FAILED'] } } } },
-        { status: 'SUCCEEDED', videoDispatch: null, chargedCredits: { gt: 0 },
-          videoTasks: { some: { id: { startsWith: 'video-legacy-' } }, every: { status: 'FAILED' } } },
-      ],
-    },
-    select: { id: true },
-    orderBy: { createdAt: 'asc' },
-  });
+  const request = await findVideoSettlementCandidate(prisma);
   if (request) await settleVideoRequestIfTerminal(prisma, request.id);
 }
