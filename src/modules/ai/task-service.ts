@@ -255,6 +255,19 @@ export async function claimNextAiTask(prisma: PrismaClient, workerId: string): P
   return null;
 }
 
+// The independent timer must keep running even when the model emits nothing.
+// Match the exact lease (including null) and test ownership at write time.
+export async function renewTaskHeartbeat(
+  prisma: PrismaClient, taskId: string, workerId: string, leaseToken: string | null,
+) {
+  const now = new Date();
+  const updated = await prisma.$executeRaw`
+    UPDATE "AiTask" SET "heartbeatAt" = ${now}, "updatedAt" = ${now}
+    WHERE id = ${taskId} AND "workerId" = ${workerId} AND status = 'RUNNING'
+      AND "leaseToken" IS NOT DISTINCT FROM ${leaseToken}::text`;
+  return updated === 1;
+}
+
 export async function heartbeatAiTask(
   prisma: PrismaClient,
   taskId: string,

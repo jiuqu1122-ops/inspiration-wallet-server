@@ -1,6 +1,14 @@
 import { Client } from 'pg';
 
-export type TaskEventSubscription = { wait: () => Promise<void>; close: () => void };
+type Wake = (sequence?: bigint) => void;
+
+function notificationSequence(value: unknown) {
+  if (typeof value !== 'string' || !/^(0|[1-9]\d{0,18})$/.test(value)) return undefined;
+  const sequence = BigInt(value);
+  return sequence <= 9_223_372_036_854_775_807n ? sequence : undefined;
+}
+
+export type TaskEventSubscription = { wait: (confirmedThrough?: bigint) => Promise<void>; close: () => void };
 
 /** One PostgreSQL connection per API process, independent of SSE connection count.
  * Notifications are only a wakeup hint. A timeout always rechecks the durable log.
@@ -10,30 +18,42 @@ export class TaskEventNotifications {
   private connecting = false;
   private stopped = false;
   private retry: ReturnType<typeof setTimeout> | undefined;
-  private readonly listeners = new Map<string, Set<() => void>>();
+  private readonly listeners = new Map<string, Set<Wake>>();
   private count = 0;
   constructor(private readonly connectionString: string, private readonly fallbackMs = 2_000) {}
 
   subscribe(taskId: string): TaskEventSubscription {
     if (this.stopped || this.count >= 256) throw new Error('Task event subscription capacity exceeded');
-    let version = 0;
-    let seen = 0;
+    // Only the reader can confirm a durable sequence. Never let an
+    // untrusted future hint advance the cursor or suppress a later wake.
+    let confirmed = -1n;
+    let pending = -1n;
+    let force = false;
     let waiter: (() => void) | undefined;
     let closed = false;
-    const wake = () => { version += 1; waiter?.(); };
-    const group = this.listeners.get(taskId) ?? new Set<() => void>();
+    const wake: Wake = sequence => {
+      if (closed || (sequence !== undefined && sequence <= confirmed)) return;
+      if (waiter) { waiter(); return; }
+      // A commit may arrive between reading a snapshot and starting to wait.
+      if (sequence === undefined) force = true;
+      else if (sequence > pending) pending = sequence;
+    };
+    const group = this.listeners.get(taskId) ?? new Set<Wake>();
     group.add(wake);
     this.listeners.set(taskId, group);
     this.count += 1;
     this.connect();
     return {
-      wait: async () => {
-        if (closed || version !== seen) { seen = version; return; }
+      wait: async through => {
+        if (through !== undefined) confirmed = through;
+        const reread = force || pending > confirmed;
+        force = false;
+        pending = -1n;
+        if (closed || reread) return;
         await new Promise<void>(resolve => {
-          const finish = () => { clearTimeout(timer); waiter = undefined; seen = version; resolve(); };
+          const finish = () => { clearTimeout(timer); waiter = undefined; resolve(); };
           const timer = setTimeout(finish, this.fallbackMs);
           waiter = finish;
-          if (closed || version !== seen) finish();
         });
       },
       close: () => {
@@ -48,7 +68,9 @@ export class TaskEventNotifications {
   }
 
   /** Also used by deterministic tests for duplicate and lost notification delivery. */
-  notify(taskId: string) { for (const wake of this.listeners.get(taskId) ?? []) wake(); }
+  notify(taskId: string, sequence?: bigint) {
+    for (const wake of this.listeners.get(taskId) ?? []) wake(sequence);
+  }
 
   private connect() {
     if (this.stopped || this.connecting || this.client || !this.count) return;
@@ -71,7 +93,9 @@ export class TaskEventNotifications {
       if (message.channel !== 'agent_task_events' || !message.payload || message.payload.length > 200) return;
       try {
         const value: unknown = JSON.parse(message.payload);
-        if (value && typeof value === 'object' && 'taskId' in value && typeof value.taskId === 'string') this.notify(value.taskId);
+        if (value && typeof value === 'object' && 'taskId' in value && typeof value.taskId === 'string') {
+          this.notify(value.taskId, notificationSequence('sequence' in value ? value.sequence : undefined));
+        }
       } catch { /* Untrusted notifications cannot change or replace the event log. */ }
     });
     void client.connect().then(() => client.query('LISTEN agent_task_events')).then(() => {

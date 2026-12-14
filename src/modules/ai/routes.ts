@@ -47,12 +47,11 @@ import {
   createAiTask,
   findUserAiTask,
   findTaskStreamStart,
-  findTaskStreamStatus,
   publicTaskSelect,
   publicTaskStatus,
   serializeAiTask,
 } from './task-service.js';
-import { parseTaskEventCursor, readTaskEventPage } from './task-events.js';
+import { parseTaskEventCursor, readTaskStreamPage } from './task-events.js';
 import { TaskEventNotifications } from './task-event-notifications.js';
 import { getModelContextCapacity } from './model-context.js';
 import { reasoningEffortSchema } from './reasoning-effort.js';
@@ -329,22 +328,24 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
       try {
         // Periodically finish the subscription; reconnecting never cancels or resubmits model work.
         while (!closed && Date.now() - started < 60_000) {
-          const events = await readTaskEventPage(app.prisma, taskId, cursor);
-          for (const event of events) {
+          perf.sseStatusQueries++;
+          const page = await readTaskStreamPage(app.prisma, request.user.sub, taskId, cursor);
+          if (!page) break;
+          for (const event of page.events) {
             await write(`id: ${taskId}:${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
             cursor = BigInt(event.sequence);
             if (closed) break;
           }
           if (closed) break;
-          if (events.length >= 128) continue;
-          perf.sseStatusQueries++;
-          const current = await findTaskStreamStatus(app.prisma, request.user.sub, taskId);
-          if (!current || current.archivedAt || (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && cursor >= current.lastEventSequence)) break;
+          // Drain a known backlog without waiting. Never spin on an empty
+          // page, even if an inconsistent historical row reports more events.
+          if (cursor < page.lastEventSequence && page.events.length) continue;
+          if (cursor >= page.lastEventSequence && ['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(page.status)) break;
           if (Date.now() - heartbeatAt > 15_000) {
             await write(': heartbeat\n\n');
             heartbeatAt = Date.now();
           }
-          await subscription.wait();
+          await subscription.wait(cursor < page.lastEventSequence ? cursor : page.lastEventSequence);
         }
       } catch (error) {
         // The durable cursor remains valid after transient DB/socket errors.

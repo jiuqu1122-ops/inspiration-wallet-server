@@ -13,6 +13,7 @@ import {
   cleanupCompletedAiTasks,
   failAiTask,
   heartbeatAiTask,
+  renewTaskHeartbeat,
   markStaleAiTaskFailed,
 } from './modules/ai/task-service.js';
 import { recoverStaleAiRequests } from './modules/ai/request-recovery.js';
@@ -132,15 +133,8 @@ async function executeTask(task: ClaimedAiTask) {
   const heartbeat = setInterval(() => {
     if (heartbeatBusy) return;
     heartbeatBusy = true;
-    void prisma.aiTask.findUnique({
-      where: { id: task.id },
-      select: { status: true, workerId: true, leaseToken: true },
-    }).then((current) => {
-      if (!current || current.status !== AiTaskStatus.RUNNING || current.workerId !== workerId || current.leaseToken !== identity.leaseToken) {
-        controller.abort(new Error('Task cancelled or ownership lost'));
-        return;
-      }
-      return heartbeatAiTask(prisma, task.id, workerId, undefined, undefined, undefined, identity.leaseToken);
+    void renewTaskHeartbeat(prisma, task.id, workerId, task.leaseToken).then(owned => {
+      if (!owned) controller.abort(new Error('Task cancelled or ownership lost'));
     }).catch(error => {
       log('task_heartbeat_failed', { ...taskLogFields(task), errorCode: 'HEARTBEAT_FAILED' });
       console.error(error);
