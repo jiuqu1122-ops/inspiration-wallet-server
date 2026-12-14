@@ -86,6 +86,7 @@ export function parseTaskEventCursor(taskId: string, value: unknown): bigint {
 export async function readTaskEventPage(prisma: PrismaClient, taskId: string, after: bigint, limit = 128) {
   const events = await prisma.aiTaskEvent.findMany({
     where: { taskId, sequence: { gt: after } },
+    select: { taskId: true, attemptId: true, sequence: true, type: true, payload: true },
     orderBy: { sequence: 'asc' }, take: Math.max(1, Math.min(256, limit)),
   });
   return events.map(taskEventEnvelope);

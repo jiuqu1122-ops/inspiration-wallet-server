@@ -16,7 +16,9 @@ const DIAGNOSTIC_AFTER_MS = 60 * 60_000;
 const activeParents: Prisma.AiRequestWhereInput = { status: { in: ['RESERVED', 'PROCESSING', 'SUCCEEDED'] } };
 const dueStatuses = ['QUEUED', 'SUBMITTING', 'SUBMISSION_PENDING', 'PROCESSING', 'PERSISTENCE_PENDING', 'CONFIRMATION_REQUIRED'];
 
-const include = { request: true, route: { include: { channel: true } } } as const;
+const include = { request: { select: {
+  userId: true, clientRequestId: true, videoDispatch: true, result: true, routeId: true,
+} }, route: { include: { channel: true } } } as const;
 type ClaimedTask = Prisma.AiVideoTaskGetPayload<{ include: typeof include }> & { leaseToken: string };
 
 export async function claimVideoTask(prisma: PrismaClient, now = new Date()): Promise<ClaimedTask | null> {

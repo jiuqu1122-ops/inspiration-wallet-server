@@ -1414,6 +1414,7 @@ export async function reserveCredits(
       if (claimed.count !== 1) throw new CloudAiError('task_ownership_lost', 'Task cancelled or ownership lost', 409);
     }
     const existing = await transaction.aiRequest.findUnique({
+      select: { id: true },
       where: {
         userId_clientRequestId: {
           userId: input.userId,
@@ -1452,6 +1453,7 @@ export async function reserveCredits(
     const canonicalModelId = reservationSnapshot?.canonicalModelId ?? input.canonicalModelId;
     const routeId = reservationSnapshot?.routeId ?? input.routeId;
     const request = await transaction.aiRequest.create({
+      select: { id: true },
       data: {
         userId: input.userId,
         clientRequestId: input.clientRequestId,
@@ -1471,6 +1473,7 @@ export async function reserveCredits(
       },
     });
     if (input.task) await transaction.aiTask.update({
+      select: { id: true },
       where: { id: input.task.taskId }, data: { aiRequestId: request.id },
     });
     await transaction.walletLedger.create({
@@ -1517,7 +1520,9 @@ export async function checkpointTaskCompletion(prisma: PrismaClient, userId: str
 }
 
 export async function resumeTaskCompletion(prisma: PrismaClient, identity: TaskExecutionIdentity) {
-  const task = await prisma.aiTask.findFirst({ where: { id: identity.taskId, workerId: identity.workerId,
+  const task = await prisma.aiTask.findFirst({
+    select: { userId: true, aiRequestId: true, completionCheckpoint: true },
+    where: { id: identity.taskId, workerId: identity.workerId,
     attemptId: identity.attemptId, ...executionLease(identity), status: 'RUNNING' } });
   const checkpoint = objectValue(task?.completionCheckpoint);
   const snapshot = objectValue(checkpoint?.settlement);
@@ -1546,7 +1551,10 @@ export async function settleCredits(
     }
     const where: Prisma.AiRequestWhereInput = { id: requestId, userId, status: { in: ['RESERVED', 'PROCESSING'] },
       ...(settlement?.resultCondition ? { result: settlement.resultCondition } : {}) };
-    const request = await transaction.aiRequest.findFirst({ where });
+    const request = await transaction.aiRequest.findFirst({ where, select: {
+      estimatedCredits: true, pricingSnapshot: true, canonicalModelId: true, routeId: true,
+      priceVersionId: true, capability: true, logicalModel: true,
+    } });
     if (!request) {
       if (settlement?.task) throw new CloudAiError('task_settlement_conflict', 'Task request has already reached a terminal state', 409);
       return;
@@ -1663,6 +1671,7 @@ export async function settleCredits(
       } : completion;
       const now = new Date();
       await transaction.aiTask.update({
+        select: { id: true },
         where: { id: settlement.task.taskId },
         data: { status: 'SUCCEEDED', stage: 'completed', progress: 100,
           result: toInputJson(finalResult), completionCheckpoint: Prisma.DbNull,
@@ -1684,7 +1693,8 @@ export async function releaseCredits(prisma: PrismaClient, userId: string, reque
 
 export async function releaseCreditsInTransaction(transaction: Prisma.TransactionClient, userId: string, requestId: string,
   failureDiagnostic?: FailureDiagnostic, result?: Prisma.InputJsonObject, resultCondition?: Prisma.AiRequestWhereInput['result']) {
-    const request = await transaction.aiRequest.findUnique({ where: { id: requestId } });
+    const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true, capability: true } });
     if (!request || request.userId !== userId || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
     await releaseMembershipQuota(transaction, request.pricingSnapshot);
     const claimed = await transaction.aiRequest.updateMany({

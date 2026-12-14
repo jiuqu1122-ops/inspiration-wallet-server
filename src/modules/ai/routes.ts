@@ -45,6 +45,9 @@ import {
   cancelUserAiTask,
   createAiTask,
   findUserAiTask,
+  findTaskStreamStart,
+  findTaskStreamStatus,
+  publicTaskSelect,
   publicTaskStatus,
   serializeAiTask,
 } from './task-service.js';
@@ -255,6 +258,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(400).send({ error: 'invalid_request', message: '任务查询参数无效' });
       }
       const task = await app.prisma.aiTask.findFirst({
+        select: publicTaskSelect,
         where: {
           userId: request.user.sub,
           requestId: parsed.data.requestId,
@@ -273,7 +277,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
       const parsed = taskParamsSchema.safeParse(request.params);
       if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', message: 'Invalid task ID' });
       const taskId = parsed.data.taskId;
-      const initial = await findUserAiTask(app.prisma, request.user.sub, taskId);
+      const initial = await findTaskStreamStart(app.prisma, request.user.sub, taskId);
       if (!initial) return reply.code(404).send({ error: 'not_found', message: '任务不存在或已过期' });
       if (initial.protocolVersion !== 2) return reply.code(409).send({ error: 'event_stream_unavailable', message: 'Use the task snapshot for protocol v1' });
       let cursor: bigint;
@@ -316,7 +320,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
           }
           if (closed) break;
           if (events.length >= 128) continue;
-          const current = await findUserAiTask(app.prisma, request.user.sub, taskId);
+          const current = await findTaskStreamStatus(app.prisma, request.user.sub, taskId);
           if (!current || current.archivedAt || (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && cursor >= current.lastEventSequence)) break;
           if (Date.now() - heartbeatAt > 15_000) {
             await write(': heartbeat\n\n');

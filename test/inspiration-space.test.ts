@@ -116,6 +116,10 @@ describe('inspiration space payload validation', () => {
   it('includes the actual prompt in published prompt cards', async () => {
     const prompt = '生成一张具有柔和侧光的产品摄影效果图。';
     const prisma = {
+      $queryRaw: vi.fn(async () => [{
+        id: 'share-prompt-1', previews: [],
+        jsonPayload: { type: 'inspiration-drawer-prompt-share', prompt },
+      }]),
       inspirationShare: {
         findMany: vi.fn(async () => [{
           id: 'share-prompt-1',
@@ -126,11 +130,6 @@ describe('inspiration space payload validation', () => {
           authorName: 'unmind',
           tags: ['产品摄影'],
           fileName: 'prompt.json',
-          jsonPayload: {
-            type: 'inspiration-drawer-prompt-share',
-            version: 1,
-            prompt,
-          },
           downloadCount: 0,
           createdAt: new Date('2026-08-29T00:00:00.000Z'),
           updatedAt: new Date('2026-08-29T00:00:00.000Z'),

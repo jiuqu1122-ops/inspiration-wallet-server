@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { writeFile } from 'node:fs/promises';
-import { AiTaskStatus, PrismaClient, type AiTask } from '@prisma/client';
+import { AiTaskStatus, PrismaClient } from '@prisma/client';
 import { env } from './config/env.js';
 import {
   type AgentExecutionProgress,
@@ -8,6 +8,7 @@ import {
 import { runClaimedModelTask } from './modules/ai/model-task-runner.js';
 import {
   claimNextAiTask,
+  type ClaimedAiTask,
   cleanupCompletedAiTasks,
   failAiTask,
   heartbeatAiTask,
@@ -33,7 +34,7 @@ function log(event: string, fields: Record<string, unknown> = {}) {
   }));
 }
 
-function taskLogFields(task: AiTask) {
+function taskLogFields(task: ClaimedAiTask) {
   return {
     requestId: task.requestId,
     taskId: task.id,
@@ -53,7 +54,7 @@ async function recoverStaleTasks() {
         { heartbeatAt: null, updatedAt: { lt: staleBefore } },
       ],
     },
-    select: { id: true, userId: true, requestId: true, type: true },
+    select: { id: true },
   });
   let recovered = 0;
   for (const task of stale) {
@@ -82,7 +83,7 @@ async function recoverStaleRequests() {
   }
 }
 
-async function executeTask(task: AiTask) {
+async function executeTask(task: ClaimedAiTask) {
   const started = Date.now();
   log('task_started', {
     ...taskLogFields(task),
@@ -184,7 +185,7 @@ async function executeTask(task: AiTask) {
   };
 
   try {
-    if (task.completionCheckpoint === null) await onProgress({ stage: 'preparing', progress: 5 });
+    if (!task.resume) await onProgress({ stage: 'preparing', progress: 5 });
     const status = await runClaimedModelTask(prisma, task, identity, {
       signal: controller.signal, onProgress, onModelEvents: queueEvents, beforeFinalize: flushEvents, pendingCheckpointEvents,
     });

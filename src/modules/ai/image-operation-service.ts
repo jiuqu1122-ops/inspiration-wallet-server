@@ -71,7 +71,11 @@ function fingerprint(input: ImageOperationInput) {
   })).digest('hex');
 }
 
-function readJournal(request: AiRequest): OperationJournal | undefined {
+const journalSelect = { status: true, result: true, userId: true } as const;
+const operationSelect = { ...journalSelect, id: true, capability: true, clientRequestId: true, logicalModel: true } as const;
+type OperationRequest = Pick<AiRequest, keyof typeof operationSelect>;
+
+function readJournal(request: Pick<AiRequest, 'result' | 'status'>): OperationJournal | undefined {
   const row = operationRecord(request.result);
   if (!row || row.imageOperationVersion !== 1 || typeof row.fingerprint !== 'string'
     || typeof row.providerId !== 'string' || typeof row.routeId !== 'string'
@@ -96,7 +100,7 @@ function publicResult(journal: OperationJournal): WalletImageOperationResult {
 }
 
 async function canonicalResult(prisma: PrismaClient, requestId: string, fallback: OperationJournal) {
-  const request = await prisma.aiRequest.findUnique({ where: { id: requestId } });
+  const request = await prisma.aiRequest.findUnique({ where: { id: requestId }, select: journalSelect });
   return publicResult(request ? readJournal(request) ?? fallback : fallback);
 }
 
@@ -188,11 +192,11 @@ function statusUrl(provider: AiProviderChannel, taskId: string, value: unknown, 
   return url.toString();
 }
 
-async function saveJournal(prisma: PrismaClient, request: AiRequest, journal: OperationJournal) {
+async function saveJournal(prisma: PrismaClient, request: OperationRequest, journal: OperationJournal) {
   // A late task-list response must never erase a receipt accepted meanwhile by
   // the original submit or a different API worker. Each write claims a revision.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const current = await prisma.aiRequest.findUnique({ where: { id: request.id } });
+    const current = await prisma.aiRequest.findUnique({ where: { id: request.id }, select: journalSelect });
     const prior = current ? readJournal(current) : undefined;
     if (!current || !prior || current.userId !== request.userId) return { updated: false, journal };
     if (!['RESERVED', 'PROCESSING'].includes(current.status)
@@ -211,7 +215,7 @@ async function saveJournal(prisma: PrismaClient, request: AiRequest, journal: Op
     });
     if (claimed.count === 1) return { updated: true, journal: merged };
   }
-  const current = await prisma.aiRequest.findUnique({ where: { id: request.id } });
+  const current = await prisma.aiRequest.findUnique({ where: { id: request.id }, select: journalSelect });
   return { updated: false, journal: current ? readJournal(current) ?? journal : journal };
 }
 
@@ -234,7 +238,7 @@ async function uploadUrls(value: unknown) {
 }
 
 async function processSnapshot(
-  prisma: PrismaClient, request: AiRequest, journal: OperationJournal,
+  prisma: PrismaClient, request: OperationRequest, journal: OperationJournal,
   checked: ReturnType<typeof checkedRoute>, snapshot: unknown,
 ) {
   // Do not supply a known task ID to the shared normalizer: that fallback is
@@ -335,7 +339,7 @@ async function processSnapshot(
   };
   next = { ...next, images, texts, uploadedUrls, requiresModal, imageOperationContext: finalContext };
   await settleOperationCredits(prisma, request.userId, request.id, journalJson(next));
-  const settled = await prisma.aiRequest.findUnique({ where: { id: request.id } });
+  const settled = await prisma.aiRequest.findUnique({ where: { id: request.id }, select: journalSelect });
   return publicResult(settled ? readJournal(settled) ?? next : next);
 }
 
@@ -446,7 +450,7 @@ export async function submitWalletImageOperation(prisma: PrismaClient, rawInput:
     return await processSnapshot(prisma, reservation.request, journal, checked, response);
   } catch (error) {
     const httpStatus = imageReadHttpStatus(error);
-    const saved = await prisma.aiRequest.findUnique({ where: { id: reservation.request.id } });
+    const saved = await prisma.aiRequest.findUnique({ where: { id: reservation.request.id }, select: journalSelect });
     const prior = saved ? readJournal(saved) : undefined;
     if (!responseReceived && !prior?.taskId && httpStatus !== null && [400, 401, 403, 404, 422].includes(httpStatus)) {
       const failed = { ...journal, status: 'failed' as const, errorCode: 'image_operation_rejected' };
@@ -468,7 +472,7 @@ export async function submitWalletImageOperation(prisma: PrismaClient, rawInput:
   }
 }
 
-async function refreshOperation(prisma: PrismaClient, request: AiRequest, journal: OperationJournal) {
+async function refreshOperation(prisma: PrismaClient, request: OperationRequest, journal: OperationJournal) {
   const route = await prisma.aiModelRoute.findUnique({ where: { id: journal.routeId }, include: { channel: true } });
   const checked = checkedRoute(route);
   if (checked.provider.id !== journal.providerId || checked.route.upstreamModelId !== journal.submittedModel
@@ -485,7 +489,7 @@ async function refreshOperation(prisma: PrismaClient, request: AiRequest, journa
     data: { result: toInputJson({ ...journal, nextRefreshAt }) },
   });
   if (claim.count !== 1) {
-    const current = await prisma.aiRequest.findUnique({ where: { id: request.id } });
+    const current = await prisma.aiRequest.findUnique({ where: { id: request.id }, select: journalSelect });
     return publicResult(current ? readJournal(current) ?? journal : journal);
   }
   try {
@@ -501,7 +505,7 @@ async function refreshOperation(prisma: PrismaClient, request: AiRequest, journa
     }
     return await processSnapshot(prisma, request, { ...journal, nextRefreshAt }, checked, snapshot);
   } catch {
-    const saved = await prisma.aiRequest.findUnique({ where: { id: request.id } });
+    const saved = await prisma.aiRequest.findUnique({ where: { id: request.id }, select: journalSelect });
     if (saved?.status === 'SUCCEEDED' && readJournal(saved)) return publicResult(readJournal(saved)!);
     const uncertain = { ...(saved ? readJournal(saved) ?? journal : journal), status: 'uncertain' as const,
       nextRefreshAt, errorCode: 'image_operation_result_unconfirmed' };
@@ -512,7 +516,7 @@ async function refreshOperation(prisma: PrismaClient, request: AiRequest, journa
 export async function getWalletImageOperation(
   prisma: PrismaClient, userId: string, clientRequestId: string, options: { refresh?: boolean } = {},
 ): Promise<WalletImageOperationResult | null> {
-  const request = await prisma.aiRequest.findUnique({ where: { userId_clientRequestId: { userId, clientRequestId } } });
+  const request = await prisma.aiRequest.findUnique({ where: { userId_clientRequestId: { userId, clientRequestId } }, select: operationSelect });
   if (!request || request.userId !== userId || request.capability !== 'IMAGE') return null;
   const journal = readJournal(request);
   if (!journal) return null;

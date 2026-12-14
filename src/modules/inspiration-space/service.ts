@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { env } from '../../config/env.js';
 import {
   deleteInspirationPreview,
@@ -282,6 +282,42 @@ export async function createInspirationShare(
   }
 }
 
+const cardSelect = {
+  id: true, kind: true, status: true, title: true, description: true, authorName: true, tags: true,
+  fileName: true, downloadCount: true, createdAt: true, updatedAt: true, publishedAt: true,
+} satisfies Prisma.InspirationShareSelect;
+
+type Card = Prisma.InspirationShareGetPayload<{ select: typeof cardSelect }>;
+
+// Keep Prisma's existing cursor semantics. Fold display JSON into the preview
+// batch (one query for the whole page), never materialize the download payload.
+async function withCardContent(prisma: PrismaClient, cards: Card[], admin: boolean) {
+  if (!cards.length) return [];
+  type Content = Pick<Parameters<typeof serializeShare>[0], 'id' | 'jsonPayload' | 'previews'>;
+  const rows = await prisma.$queryRaw<Content[]>`
+    SELECT s.id, CASE
+      WHEN s.kind = 'PROMPT' THEN jsonb_build_object(
+        'type', s."jsonPayload"->'type', 'prompt', s."jsonPayload"->'prompt')
+      WHEN ${admin} AND s.kind = 'AGENT' THEN jsonb_build_object(
+        'type', s."jsonPayload"->'type', 'version', s."jsonPayload"->'version',
+        'markdown', s."jsonPayload"->'markdown')
+    END AS "jsonPayload",
+    COALESCE((
+      SELECT jsonb_agg(to_jsonb(p) || jsonb_build_object(
+        'createdAt', to_char(p."createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'))
+        ORDER BY p."sortOrder", p.id)
+      FROM "InspirationSharePreview" p WHERE p."shareId" = s.id
+    ), '[]'::jsonb) AS previews
+    FROM "InspirationShare" s
+    WHERE s.id IN (${Prisma.join(cards.map(card => card.id))})
+      AND (${admin} OR s.status = 'PUBLISHED')`;
+  const byId = new Map(rows.map(row => [row.id, row]));
+  return cards.flatMap(card => {
+    const content = byId.get(card.id);
+    return content ? [{ ...card, ...content }] : [];
+  });
+}
+
 export async function listPublishedInspirationShares(
   prisma: PrismaClient,
   input: {
@@ -310,12 +346,12 @@ export async function listPublishedInspirationShares(
     ...(input.cursor ? { cursor: { id: input.cursor }, skip: 1 } : {}),
     orderBy: [{ publishedAt: 'desc' }, { id: 'desc' }],
     take: input.limit + 1,
-    include: shareInclude,
+    select: cardSelect,
   });
   const hasMore = items.length > input.limit;
   const page = hasMore ? items.slice(0, input.limit) : items;
   return {
-    items: page.map(serializeShare),
+    items: (await withCardContent(prisma, page, false)).map(serializeShare),
     nextCursor: hasMore ? page.at(-1)?.id ?? null : null,
   };
 }
@@ -337,7 +373,7 @@ export async function getInspirationShareDownload(prisma: PrismaClient, shareId:
     if (!share) return null;
     await transaction.inspirationShare.update({
       where: { id: share.id },
-      data: { downloadCount: { increment: 1 } },
+      data: { downloadCount: { increment: 1 } }, select: { id: true },
     });
     return share;
   });
@@ -359,12 +395,11 @@ export async function listAdminInspirationShares(
     ...(input.status ? { where: { status: input.status } } : {}),
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     take: input.limit,
-    include: shareInclude,
+    select: cardSelect,
   });
   return {
-    items: shares.map((share) => ({
+    items: (await withCardContent(prisma, shares, true)).map((share) => ({
       ...serializeShare(share),
-      prompt: share.kind === 'PROMPT' ? promptFromPayload(share.jsonPayload) : null,
       agentMarkdown: share.kind === 'AGENT' ? agentMarkdownFromPayload(share.jsonPayload) : null,
     })),
   };

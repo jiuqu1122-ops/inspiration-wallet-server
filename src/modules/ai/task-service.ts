@@ -17,7 +17,17 @@ const publicType = (type: AiTaskType) => (
 
 export const publicTaskStatus = (status: AiTaskStatus) => status.toLowerCase();
 
-export function serializeAiTask(task: AiTask) {
+export const publicTaskSelect = {
+  id: true, type: true, status: true, progress: true, stage: true, result: true, error: true,
+  requestId: true, protocolVersion: true, attemptId: true, lastEventSequence: true,
+  archivedAt: true, retryCount: true, createdAt: true, startedAt: true, completedAt: true, updatedAt: true,
+} satisfies Prisma.AiTaskSelect;
+
+const admissionSelect = {
+  id: true, requestId: true, type: true, status: true, protocolVersion: true, attemptId: true, payloadHash: true,
+} satisfies Prisma.AiTaskSelect;
+
+export function serializeAiTask(task: Prisma.AiTaskGetPayload<{ select: typeof publicTaskSelect }>) {
   return {
     taskId: task.id,
     type: publicType(task.type),
@@ -51,8 +61,14 @@ function taskPayloadHash(type: AiTaskType, payload: unknown) {
   return createHash('sha256').update(canonicalJson({ type, payload })).digest('hex');
 }
 
-function assertSameTaskPayload(task: AiTask, hash: string) {
-  const existingHash = task.payloadHash ?? taskPayloadHash(task.type, task.payload);
+async function assertSameTaskPayload(
+  db: Prisma.TransactionClient,
+  task: Prisma.AiTaskGetPayload<{ select: typeof admissionSelect }>,
+  hash: string,
+) {
+  // Only tasks written before payload hashes need the original JSON.
+  const existingHash = task.payloadHash ?? taskPayloadHash(task.type,
+    (await db.aiTask.findUniqueOrThrow({ where: { id: task.id }, select: { payload: true } })).payload);
   if (existingHash !== hash) {
     throw new CloudAiError('idempotency_conflict', 'This request ID is already bound to a different task payload', 409);
   }
@@ -73,10 +89,10 @@ export async function createAiTask(
   const payloadHash = taskPayloadHash(type, input.payload);
   const key = { userId, type, requestId: input.requestId };
   const existing = await prisma.aiTask.findUnique({
-    where: { userId_type_requestId: key },
+    where: { userId_type_requestId: key }, select: admissionSelect,
   });
   if (existing) {
-    assertSameTaskPayload(existing, payloadHash);
+    await assertSameTaskPayload(prisma, existing, payloadHash);
     return { task: existing, created: false };
   }
 
@@ -84,12 +100,13 @@ export async function createAiTask(
     const create = async (transaction: Prisma.TransactionClient) => {
       // Serialize admission per account without keeping a database lock during model work.
       await transaction.$executeRaw(Prisma.sql`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`);
-      const raced = await transaction.aiTask.findUnique({ where: { userId_type_requestId: key } });
-      if (raced) { assertSameTaskPayload(raced, payloadHash); return { task: raced, created: false }; }
+      const raced = await transaction.aiTask.findUnique({ where: { userId_type_requestId: key }, select: admissionSelect });
+      if (raced) { await assertSameTaskPayload(transaction, raced, payloadHash); return { task: raced, created: false }; }
       if (await transaction.aiTask.count({ where: { userId, status: { in: ['QUEUED', 'RUNNING'] } } }) >= 8) {
         throw new CloudAiError('task_capacity_exceeded', 'You already have the maximum number of queued or running AI tasks', 429);
       }
       const task = await transaction.aiTask.create({
+        select: admissionSelect,
         data: {
           ...key,
           protocolVersion: input.protocolVersion ?? 1,
@@ -109,20 +126,40 @@ export async function createAiTask(
       throw error;
     }
     const task = await prisma.aiTask.findUniqueOrThrow({
-      where: { userId_type_requestId: key },
+      where: { userId_type_requestId: key }, select: admissionSelect,
     });
-    assertSameTaskPayload(task, payloadHash);
+    await assertSameTaskPayload(prisma, task, payloadHash);
     return { task, created: false };
   }
 }
 
 export async function findUserAiTask(prisma: PrismaClient, userId: string, taskId: string) {
-  return prisma.aiTask.findFirst({ where: { id: taskId, userId } });
+  return prisma.aiTask.findFirst({ where: { id: taskId, userId }, select: publicTaskSelect });
+}
+
+// Prisma adds the primary key to findFirst even when omitted. These hot
+// probes use explicit columns and still authorize the owner on each read.
+// Return the enum label as text to avoid driver type discovery per connection.
+export async function findTaskStreamStart(prisma: PrismaClient, userId: string, taskId: string) {
+  type Start = Pick<AiTask, 'protocolVersion' | 'archivedAt' | 'eventFloorSequence' | 'lastEventSequence'>;
+  const [task] = await prisma.$queryRaw<Start[]>`
+    SELECT "protocolVersion", "archivedAt", "eventFloorSequence", "lastEventSequence"
+    FROM "AiTask" WHERE id = ${taskId} AND "userId" = ${userId}`;
+  return task ?? null;
+}
+
+export async function findTaskStreamStatus(prisma: PrismaClient, userId: string, taskId: string) {
+  type Status = Pick<AiTask, 'status' | 'archivedAt' | 'lastEventSequence'>;
+  const [task] = await prisma.$queryRaw<Status[]>`
+    SELECT status::text AS status, "archivedAt", "lastEventSequence"
+    FROM "AiTask" WHERE id = ${taskId} AND "userId" = ${userId}`;
+  return task ?? null;
 }
 
 export async function cancelUserAiTask(prisma: PrismaClient, userId: string, taskId: string) {
   return prisma.$transaction(async transaction => {
-    const existing = await transaction.aiTask.findFirst({ where: { id: taskId, userId } });
+    const existing = await transaction.aiTask.findFirst({ where: { id: taskId, userId },
+      select: { id: true, aiRequestId: true, protocolVersion: true, attemptId: true } });
     if (!existing) return null;
     const completedAt = new Date();
     const cancelled = await transaction.aiTask.updateMany({
@@ -141,19 +178,20 @@ export async function cancelUserAiTask(prisma: PrismaClient, userId: string, tas
       },
   });
   if (cancelled.count === 1) {
-    await releaseTaskRequest(transaction, existing);
+    await releaseTaskRequest(transaction, taskId);
     if (existing.protocolVersion === 2) await appendTaskEventsInTransaction(transaction, taskId, existing.attemptId!, [{
       type: 'task.cancelled', payload: { billingStatus: 'released', upstreamOutcome: existing.aiRequestId ? 'unknown' : 'not_submitted' },
     }]);
   }
-  return transaction.aiTask.findFirst({ where: { id: taskId, userId } });
+  return transaction.aiTask.findFirst({ where: { id: taskId, userId }, select: publicTaskSelect });
   });
 }
 
-async function releaseTaskRequest(transaction: Prisma.TransactionClient, task: AiTask, error?: unknown) {
+async function releaseTaskRequest(transaction: Prisma.TransactionClient, taskId: string, error?: unknown) {
   // CAS may have waited for the reservation transaction; refresh its newly
   // committed request link while still holding the task lock.
-  task = await transaction.aiTask.findUniqueOrThrow({ where: { id: task.id } });
+  const task = await transaction.aiTask.findUniqueOrThrow({ where: { id: taskId },
+    select: { userId: true, requestId: true, aiRequestId: true, payloadHash: true } });
   // Modern reservations attach their request in the same transaction. No link
   // means this task never acquired a hold; a colliding client ID is not its money.
   if (!task.aiRequestId && task.payloadHash !== null) return;
@@ -164,19 +202,32 @@ async function releaseTaskRequest(transaction: Prisma.TransactionClient, task: A
     error ? buildFailureDiagnostic(error, { stage: 'text_request' }) : undefined);
 }
 
-export async function claimNextAiTask(prisma: PrismaClient, workerId: string) {
+const executionSelect = {
+  id: true, userId: true, requestId: true, type: true, protocolVersion: true,
+  retryCount: true, createdAt: true, attemptId: true, leaseToken: true,
+} satisfies Prisma.AiTaskSelect;
+
+export type ClaimedAiTask = Prisma.AiTaskGetPayload<{ select: typeof executionSelect }> &
+  ({ resume: true } | { resume: false; payload: AiTask['payload'] });
+
+export async function claimNextAiTask(prisma: PrismaClient, workerId: string): Promise<ClaimedAiTask | null> {
   for (let attempt = 0; attempt < 8; attempt += 1) {
     const pending = await prisma.aiTask.findFirst({ where: { status: AiTaskStatus.RUNNING, stage: 'settlement_pending',
       completionCheckpoint: { not: Prisma.DbNull }, heartbeatAt: { lt: new Date(Date.now() - 5_000) } },
-      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }] });
+      select: { id: true }, orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }] });
     if (pending) {
       const claimed = await prisma.aiTask.updateMany({ where: { id: pending.id, status: AiTaskStatus.RUNNING,
         stage: 'settlement_pending' }, data: { workerId, leaseToken: randomUUID(), stage: 'settling', heartbeatAt: new Date() } });
-      if (claimed.count === 1) return prisma.aiTask.findUniqueOrThrow({ where: { id: pending.id } });
+      if (claimed.count === 1) {
+        // resumeTaskCompletion rechecks the lease and reads the checkpoint once.
+        const task = await prisma.aiTask.findUniqueOrThrow({ where: { id: pending.id }, select: executionSelect });
+        return { ...task, resume: true };
+      }
       continue;
     }
     const queued = await prisma.aiTask.findFirst({
       where: { status: AiTaskStatus.QUEUED },
+      select: { id: true, attemptId: true, startedAt: true },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
     if (!queued) return null;
@@ -195,7 +246,10 @@ export async function claimNextAiTask(prisma: PrismaClient, workerId: string) {
       },
     });
     if (claimed.count === 1) {
-      return prisma.aiTask.findUniqueOrThrow({ where: { id: queued.id } });
+      const task = await prisma.aiTask.findUniqueOrThrow({ where: { id: queued.id },
+        select: { ...executionSelect, payload: true, completionCheckpoint: true } });
+      const { completionCheckpoint, ...execution } = task;
+      return { ...execution, resume: completionCheckpoint !== null };
     }
   }
   return null;
@@ -268,6 +322,16 @@ export function sanitizeTaskError(error: unknown): PublicTaskError {
   };
 }
 
+// Failure checks only need presence. JSON null also deserializes to JS null.
+export async function readTaskRecoveryState(db: Prisma.TransactionClient, taskId: string) {
+  type State = Pick<AiTask, 'protocolVersion' | 'attemptId' | 'status'> & { hasCheckpoint: boolean };
+  const [state] = await db.$queryRaw<State[]>`
+    SELECT "protocolVersion", "attemptId", status::text AS status,
+      ("completionCheckpoint" IS NOT NULL AND "completionCheckpoint" <> 'null'::jsonb) AS "hasCheckpoint"
+    FROM "AiTask" WHERE id = ${taskId}`;
+  return state;
+}
+
 export async function failAiTask(
   prisma: PrismaClient,
   taskId: string,
@@ -277,8 +341,8 @@ export async function failAiTask(
 ) {
   const now = new Date();
   return prisma.$transaction(async transaction => {
-    const existing = await transaction.aiTask.findUnique({ where: { id: taskId } });
-    if (existing?.completionCheckpoint !== null && existing?.completionCheckpoint !== undefined) {
+    const existing = await readTaskRecoveryState(transaction, taskId);
+    if (existing?.hasCheckpoint) {
       return transaction.aiTask.updateMany({ where: { id: taskId, workerId, ...(leaseToken ? { leaseToken } : {}), status: AiTaskStatus.RUNNING },
         data: { stage: 'settlement_pending', heartbeatAt: now } });
     }
@@ -293,7 +357,7 @@ export async function failAiTask(
       },
   });
   if (failed.count === 1 && existing) {
-    await releaseTaskRequest(transaction, existing, error);
+    await releaseTaskRequest(transaction, taskId, error);
     if (existing.protocolVersion === 2) await appendTaskEventsInTransaction(transaction, taskId, existing.attemptId!, [{
       type: 'task.failed', payload: { error: sanitizeTaskError(error), billingStatus: 'released',
         upstreamOutcome: sanitizeTaskError(error).code === 'UPSTREAM_RESULT_UNKNOWN' ? 'unknown' : 'failed' },
@@ -310,8 +374,8 @@ export async function markStaleAiTaskFailed(
 ) {
   const now = new Date();
   return prisma.$transaction(async transaction => {
-    const existing = await transaction.aiTask.findUnique({ where: { id: taskId } });
-    if (existing?.completionCheckpoint !== null && existing?.completionCheckpoint !== undefined) {
+    const existing = await readTaskRecoveryState(transaction, taskId);
+    if (existing?.hasCheckpoint) {
       return transaction.aiTask.updateMany({ where: { id: taskId, status: AiTaskStatus.RUNNING,
         OR: [{ heartbeatAt: { lt: staleBefore } }, { heartbeatAt: null, updatedAt: { lt: staleBefore } }] },
         data: { stage: 'settlement_pending', workerId: null, leaseToken: null, heartbeatAt: now } });
@@ -335,7 +399,7 @@ export async function markStaleAiTaskFailed(
       },
   });
   if (failed.count === 1 && existing) {
-    await releaseTaskRequest(transaction, existing);
+    await releaseTaskRequest(transaction, taskId);
     if (existing.protocolVersion === 2) await appendTaskEventsInTransaction(transaction, taskId, existing.attemptId!, [{
       type: 'task.failed', payload: { error: { code: 'WORKER_LOST', message: 'Worker disconnected; upstream outcome may be unknown' },
         billingStatus: 'released', upstreamOutcome: 'unknown' },
@@ -348,10 +412,10 @@ export async function markStaleAiTaskFailed(
 export async function cleanupCompletedAiTasks(prisma: PrismaClient, completedBefore: Date) {
   const old = await prisma.aiTask.findMany({ where: { protocolVersion: 2, archivedAt: null,
     status: { in: ['SUCCEEDED', 'FAILED', 'CANCELLED'] }, completedAt: { lt: completedBefore } }, take: 100,
-    orderBy: [{ completedAt: 'asc' }, { id: 'asc' }] });
+    select: { id: true, lastEventSequence: true }, orderBy: [{ completedAt: 'asc' }, { id: 'asc' }] });
   for (const task of old) await prisma.$transaction(async transaction => {
     await transaction.aiTaskEvent.deleteMany({ where: { taskId: task.id } });
-    await transaction.aiTask.update({ where: { id: task.id }, data: { payload: {}, result: Prisma.DbNull,
+    await transaction.aiTask.update({ where: { id: task.id }, select: { id: true }, data: { payload: {}, result: Prisma.DbNull,
       completionCheckpoint: Prisma.DbNull, archivedAt: new Date(), eventFloorSequence: task.lastEventSequence, eventBytes: 0 } });
   });
   const legacy = await prisma.aiTask.deleteMany({

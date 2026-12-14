@@ -1,14 +1,14 @@
-import { AiTaskType, type AiTask, type PrismaClient } from '@prisma/client';
+import { AiTaskType, type PrismaClient } from '@prisma/client';
 import { agentTaskPayloadSchema, inspirationTaskPayloadSchema } from './task-schema.js';
 import { executeWalletAgentChat, executeWalletInspirationAnalysis, resumeTaskCompletion, type AgentExecutionOptions } from './service.js';
-import { failAiTask } from './task-service.js';
+import { failAiTask, readTaskRecoveryState, type ClaimedAiTask } from './task-service.js';
 import { executionLease, type TaskExecutionIdentity } from './task-events.js';
 
 export async function runClaimedModelTask(
-  prisma: PrismaClient, task: AiTask, identity: TaskExecutionIdentity, options: AgentExecutionOptions = {},
+  prisma: PrismaClient, task: ClaimedAiTask, identity: TaskExecutionIdentity, options: AgentExecutionOptions = {},
 ): Promise<'completed' | 'settlement_pending' | 'failed'> {
   try {
-    if (task.completionCheckpoint !== null) {
+    if (task.resume) {
       await resumeTaskCompletion(prisma, identity);
     } else if (task.type === AiTaskType.AGENT_CHAT) {
       await executeWalletAgentChat(prisma, { userId: task.userId, clientRequestId: task.requestId,
@@ -19,9 +19,9 @@ export async function runClaimedModelTask(
     }
     return 'completed';
   } catch (error) {
-    const current = await prisma.aiTask.findUnique({ where: { id: task.id } });
+    const current = await readTaskRecoveryState(prisma, task.id);
     if (current?.status === 'SUCCEEDED') return 'completed';
-    if (current?.status === 'RUNNING' && current.completionCheckpoint !== null) {
+    if (current?.status === 'RUNNING' && current.hasCheckpoint) {
       // The provider has finished. A billing/DB outage must never destroy its
       // durable receipt, release its hold, or send another provider request.
       await prisma.aiTask.updateMany({ where: { id: task.id, status: 'RUNNING', workerId: identity.workerId,

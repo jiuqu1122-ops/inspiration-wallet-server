@@ -227,7 +227,7 @@ export async function reserveMembershipQuota(
       expiresAt: { gt: now },
     },
     orderBy: { expiresAt: 'desc' },
-    include: { plan: { include: { versions: { orderBy: { version: 'desc' }, take: 1 } } } },
+    select: { id: true }, // Only the post-lock read can supply authoritative quota rules.
   });
   if (!initial) return null;
   await lockMembership(transaction, initial.id);

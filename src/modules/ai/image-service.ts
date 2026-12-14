@@ -5837,6 +5837,7 @@ async function reserveImageCredits(
     : fallbackUnitCredits!.toString();
   const reservation = await prisma.$transaction(async (transaction) => {
     let existing = await transaction.aiRequest.findUnique({
+      select: { id: true, status: true, result: true, pricingSnapshot: true },
       where: { userId_clientRequestId: { userId: input.userId, clientRequestId: input.clientRequestId } },
     });
     if (existing?.status === 'SUCCEEDED') {
@@ -5889,6 +5890,7 @@ async function reserveImageCredits(
     const wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
     if (reusableRequest) {
       const request = await transaction.aiRequest.update({
+        select: { id: true },
         where: { id: reusableRequest.id },
         data: {
           status: 'RESERVED',
@@ -5919,6 +5921,7 @@ async function reserveImageCredits(
       return { requestId: request.id, estimated, unitCredits, pricingSnapshot: reservationSnapshot };
     }
     const request = await transaction.aiRequest.create({
+      select: { id: true },
       data: {
         userId: input.userId,
         clientRequestId: input.clientRequestId,
@@ -6015,7 +6018,8 @@ async function settleImageCredits(
     };
   let settledCredits = creditDecimal(0);
   await prisma.$transaction(async (transaction) => {
-    const request = await transaction.aiRequest.findUnique({ where: { id: requestId } });
+    const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true } });
     if (!request
       || request.userId !== input.userId
       || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
@@ -6102,7 +6106,8 @@ async function releaseImageCredits(
 ) {
   const estimatedCredits = creditDecimal(estimated);
   await prisma.$transaction(async (transaction) => {
-    const request = await transaction.aiRequest.findUnique({ where: { id: requestId } });
+    const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true } });
     if (!request || request.userId !== input.userId || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
     await releaseMembershipQuota(transaction, request.pricingSnapshot);
     const claimed = await transaction.aiRequest.updateMany({
@@ -7576,6 +7581,10 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
   }
 }
 
+const imageSnapshotSelect = {
+  capability: true, status: true, result: true, failureDiagnostic: true, completedAt: true,
+} satisfies Prisma.AiRequestSelect;
+
 export async function getWalletImageGenerationByRequest(
   prisma: PrismaClient,
   userId: string,
@@ -7588,14 +7597,12 @@ export async function getWalletImageGenerationByRequest(
         clientRequestId,
       },
     },
-    select: {
-      capability: true,
-      status: true,
-      result: true,
-      failureDiagnostic: true,
-      completedAt: true,
-    },
+    select: imageSnapshotSelect,
   });
+  return publicImageSnapshot(request);
+}
+
+function publicImageSnapshot(request: Prisma.AiRequestGetPayload<{ select: typeof imageSnapshotSelect }> | null) {
   if (!request || request.capability !== 'IMAGE') return null;
   const result = parseWalletImageGenerationResult(
     storageService.rewriteStoredUrls(request.result) as Prisma.JsonValue | null,
@@ -7631,12 +7638,13 @@ export async function recoverWalletImageGeneration(prisma: PrismaClient, userId:
 async function resumeWalletImageGeneration(prisma: PrismaClient, userId: string, clientRequestId: string) {
   const request = await prisma.aiRequest.findUnique({
     where: { userId_clientRequestId: { userId, clientRequestId } },
-    include: { route: { include: { channel: true } } },
+    select: { ...imageSnapshotSelect, id: true, userId: true, pricingSnapshot: true, routeId: true,
+      canonicalModelId: true, estimatedCredits: true, route: { include: { channel: true } } },
   });
   if (!request || request.userId !== userId || request.capability !== 'IMAGE') {
     throw new CloudAiError('image_request_not_found', '没有找到对应的生图任务', 404);
   }
-  if (request.status === 'SUCCEEDED') return getWalletImageGenerationByRequest(prisma, userId, clientRequestId);
+  if (request.status === 'SUCCEEDED') return publicImageSnapshot(request);
   if (request.status !== 'PROCESSING' || !imageRecoveryDiagnostic(request.result)) {
     throw new CloudAiError('image_recovery_unavailable', '该请求没有待恢复的图片任务', 409);
   }

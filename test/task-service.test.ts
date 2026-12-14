@@ -72,6 +72,7 @@ function taskPrisma(initial?: AiTask) {
     },
   };
   const fake = { aiTask, aiRequest: { findUnique: async () => null },
+    $queryRaw: async () => task ? [{ ...task, hasCheckpoint: task.completionCheckpoint !== null }] : [],
     $executeRaw: async () => 1,
     $transaction: async (callback: (client: unknown) => unknown) => callback(fake) };
   return {

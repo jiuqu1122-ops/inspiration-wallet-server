@@ -301,7 +301,8 @@ export async function recoverNextArkCanvasLayerOutput(prisma: PrismaClient, now 
 }
 
 export async function getCanvasLayerRequest(prisma: PrismaClient, userId: string, clientRequestId: string, fingerprint?: string) {
-  const row = await prisma.aiRequest.findUnique({ where: identity(userId, clientRequestId) });
+  const row = await prisma.aiRequest.findUnique({ where: identity(userId, clientRequestId),
+    select: { result: true, chargeBreakdown: true, status: true, logicalModel: true, chargedCredits: true } });
   if (!row) return null;
   const result = jsonRecord(row.result);
   if (result.canvasLayersVersion !== 1 || fingerprint && result.fingerprint !== fingerprint) {

@@ -204,11 +204,11 @@ const safeAssetStates = new Set(['available', 'ready', 'saved', 'saving', 'faile
 
 type PublicVideoTaskInput = {
   id: string;
-  upstreamTaskId: string | null;
+  upstreamTaskId?: string | null;
   outputIndex?: number;
   status: string;
   assetState: string | null;
-  videoAvailable: boolean | null;
+  videoAvailable?: boolean | null;
   pollAfterMs: number | null;
   resultUrl: string | null;
   nextPollAt?: Date | null;
@@ -303,10 +303,16 @@ export function publicVideoRequest(request: VideoRequestRecord) {
   };
 }
 
+const videoViewSelect = {
+  id: true, outputIndex: true, status: true, assetState: true, pollAfterMs: true,
+  resultUrl: true, nextPollAt: true, failureDiagnostic: true,
+} as const;
+
 export async function getVideoRequestByClientId(prisma: PrismaClient, userId: string, clientRequestId: string) {
   const row = await prisma.aiRequest.findFirst({
     where: { userId, clientRequestId, capability: 'VIDEO' },
-    include: { videoTasks: { orderBy: { outputIndex: 'asc' } } },
+    select: { id: true, clientRequestId: true, logicalModel: true, status: true, chargedCredits: true,
+      result: true, failureDiagnostic: true, videoTasks: { select: videoViewSelect, orderBy: { outputIndex: 'asc' } } },
   });
   return row ? publicVideoRequest(row) : null;
 }
@@ -321,7 +327,7 @@ export async function getVideoTaskForUser(
       request: { userId, capability: 'VIDEO', ...(clientRequestId ? { clientRequestId } : {}) },
       OR: [{ id: taskId }, ...(clientRequestId ? [{ upstreamTaskId: taskId }] : [])],
     },
-    include: { request: { select: { status: true, failureDiagnostic: true } } },
+    select: { ...videoViewSelect, request: { select: { status: true, failureDiagnostic: true } } },
   });
   if (task) {
     const view = publicVideoTask(['FAILED', 'REFUNDED'].includes(task.request.status)
