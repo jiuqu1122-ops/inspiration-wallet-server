@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs';
+import { open } from 'node:fs/promises';
 import type { FastifyReply } from 'fastify';
 import { env } from '../../config/env.js';
 import { assertPublicProviderUrl } from '../providers/url.js';
@@ -88,7 +88,7 @@ export async function serveImageResultWithFallback(
     const local = await getImageResult(key);
     if (local) {
       if (redirect === '0') return temporaryUrl(key, reply);
-      const stream = createReadStream(local.path);
+      const stream = (await open(local.path, 'r')).createReadStream();
       if (reply.raw.destroyed) { stream.destroy(); return reply; }
       reply.raw.once('close', () => stream.destroy());
       return reply

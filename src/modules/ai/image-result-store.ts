@@ -1,14 +1,12 @@
-import { observeScan } from '../../lib/performance-metrics.js';
+import { ImageResultIndex } from './image-result-index.js';
+import { IMAGE_RESULT_KEY_PATTERN as RESULT_KEY_PATTERN } from './image-result-fallback-core.js';
 import { randomBytes } from 'node:crypto';
-import { copyFile, open, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { copyFile, link, open, mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { env } from '../../config/env.js';
 
-const RESULT_KEY_PATTERN = /^[a-f0-9]{64}\.(?:png|jpe?g|webp|gif|avif)$/;
 const MAX_SINGLE_IMAGE_BYTES = 64 * 1024 * 1024;
-const PRUNE_INTERVAL_MS = 60_000;
-let lastPrunedAt = 0;
-let pendingPrune: Promise<void> | null = null;
+let index: ImageResultIndex | undefined;
 const pendingStorageMirrorKeys = new Set<string>();
 
 function extensionForMime(mime: string) {
@@ -62,55 +60,48 @@ export function markImageResultStorageMirrorPending(key: string) {
 }
 
 export function clearImageResultStorageMirrorPending(key: string) {
-  pendingStorageMirrorKeys.delete(key);
+  if (pendingStorageMirrorKeys.delete(key)) index?.schedule(key);
 }
 
 export function isImageResultStorageMirrorPending(key: string) {
   return pendingStorageMirrorKeys.has(key);
 }
 
-async function pruneImageResults(force = false) {
-  const now = Date.now();
-  if (!force && now - lastPrunedAt < PRUNE_INTERVAL_MS) return;
-  if (pendingPrune) return pendingPrune;
-  pendingPrune = (async () => {
-    await mkdir(env.IMAGE_RESULT_STORE_DIR, { recursive: true });
-    const started = performance.now();
-    const entries = await readdir(env.IMAGE_RESULT_STORE_DIR, { withFileTypes: true });
-    const files: Array<{ name: string; size: number; mtimeMs: number }> = [];
-    let fileCount = 0;
-    for (const entry of entries) {
-      if (!entry.isFile()) continue;
-      fileCount++;
-      if (!RESULT_KEY_PATTERN.test(entry.name)) continue;
-      const path = join(env.IMAGE_RESULT_STORE_DIR, entry.name);
-      const info = await stat(path).catch(() => null);
-      if (!info) continue;
-      if (info.mtimeMs + env.IMAGE_RESULT_TTL_MINUTES * 60_000 <= now) {
-        await rm(path, { force: true }).catch(() => {});
-        continue;
-      }
-      files.push({ name: entry.name, size: info.size, mtimeMs: info.mtimeMs });
-    }
-    let total = files.reduce((sum, file) => sum + file.size, 0);
-    const maximum = env.IMAGE_RESULT_STORE_MAX_MB * 1024 * 1024;
-    for (const file of files.sort((left, right) => left.mtimeMs - right.mtimeMs)) {
-      if (total <= maximum) break;
-      await rm(join(env.IMAGE_RESULT_STORE_DIR, file.name), { force: true }).catch(() => {});
-      total -= file.size;
-    }
-    observeScan('result', started, fileCount);
-    lastPrunedAt = now;
-  })().finally(() => {
-    pendingPrune = null;
-  });
-  return pendingPrune;
+async function prepareStore() {
+  const dir = env.IMAGE_RESULT_STORE_DIR;
+  await mkdir(dir, { recursive: true });
+  if (!index || index.directory !== dir) {
+    index?.close();
+    index = new ImageResultIndex(dir, env.IMAGE_RESULT_TTL_MINUTES * 60_000,
+      env.IMAGE_RESULT_STORE_MAX_MB * 1024 * 1024, isImageResultStorageMirrorPending);
+  }
+  const current = index;
+  await current.prepare();
+  return current;
+}
+
+export async function createImageStagingDirectory() {
+  const dir = env.IMAGE_RESULT_STORE_DIR;
+  await mkdir(dir, { recursive: true });
+  return mkdtemp(join(dir, '.image-stage-'));
+}
+
+// Keep the upload readable even if another process trims the original name.
+// A hard link consumes no additional data blocks. Unsupported filesystems
+// retain the original path and process-local pending protection.
+export async function pinImageResult(path: string) {
+  const pin = join(dirname(path), '.mirror-' + randomBytes(16).toString('hex'));
+  try {
+    await link(path, pin);
+    return { path: pin, release: () => rm(pin, { force: true }).catch(() => {}) };
+  } catch {
+    return { path, release: async () => {} };
+  }
 }
 
 export async function createImageResultFromResponse(response: Response) {
   if (!response.body) throw new Error('generated image response has no body');
-  await mkdir(env.IMAGE_RESULT_STORE_DIR, { recursive: true });
-  await pruneImageResults();
+  const store = await prepareStore();
 
   const declaredLength = Number(response.headers.get('content-length') || '0');
   if (Number.isFinite(declaredLength) && declaredLength > MAX_SINGLE_IMAGE_BYTES) {
@@ -118,7 +109,7 @@ export async function createImageResultFromResponse(response: Response) {
   }
 
   const temporaryName = `.pending-${randomBytes(32).toString('hex')}`;
-  const temporaryPath = join(env.IMAGE_RESULT_STORE_DIR, temporaryName);
+  const temporaryPath = join(store.directory, temporaryName);
   const file = await open(temporaryPath, 'w');
   const reader = response.body.getReader();
   const prefixChunks: Buffer[] = [];
@@ -177,8 +168,8 @@ export async function createImageResultFromResponse(response: Response) {
       throw new Error('generated image response did not contain valid image bytes');
     }
     const key = `${randomBytes(32).toString('hex')}.${extensionForMime(mime)}`;
-    await rename(temporaryPath, join(env.IMAGE_RESULT_STORE_DIR, key));
-    void pruneImageResults(true).catch(() => {});
+    await rename(temporaryPath, join(store.directory, key));
+    store.schedule(key);
     return imageResultUrl(key);
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => {});
@@ -186,23 +177,31 @@ export async function createImageResultFromResponse(response: Response) {
   }
 }
 
-export async function createImageResultFromFile(sourcePath: string, mime: string) {
-  await mkdir(env.IMAGE_RESULT_STORE_DIR, { recursive: true });
-  await pruneImageResults();
+export async function createImageResultFromFile(sourcePath: string, mime: string, ownership: 'borrow' | 'move' = 'borrow') {
+  const store = await prepareStore();
   const source = await stat(sourcePath);
   if (!source.isFile() || source.size <= 0) throw new Error('generated image temporary file is empty');
   if (source.size > MAX_SINGLE_IMAGE_BYTES) throw new Error('generated image is too large');
   const key = `${randomBytes(32).toString('hex')}.${extensionForMime(mime)}`;
-  const destination = join(env.IMAGE_RESULT_STORE_DIR, key);
+  const destination = join(store.directory, key);
   const temporaryPath = `${destination}.pending`;
   try {
+    if (ownership === 'move') {
+      try {
+        await rename(sourcePath, destination);
+        store.schedule(key);
+        return imageResultUrl(key);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error;
+      }
+    }
     await copyFile(sourcePath, temporaryPath);
     await rename(temporaryPath, destination);
   } catch (error) {
     await rm(temporaryPath, { force: true }).catch(() => {});
     throw error;
   }
-  void pruneImageResults(true).catch(() => {});
+  store.schedule(key);
   return imageResultUrl(key);
 }
 
@@ -212,7 +211,9 @@ export async function getImageResult(key: string) {
   const info = await stat(path).catch(() => null);
   if (!info?.isFile()) return null;
   if (info.mtimeMs + env.IMAGE_RESULT_TTL_MINUTES * 60_000 <= Date.now()) {
-    await rm(path, { force: true }).catch(() => {});
+    if (info.nlink === 1 && !isImageResultStorageMirrorPending(key)) {
+      await rm(path, { force: true }).catch(() => {});
+    }
     return null;
   }
   const extension = key.split('.').pop()?.toLowerCase() || 'jpg';

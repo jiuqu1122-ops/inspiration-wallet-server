@@ -1,6 +1,6 @@
 import { observeScan } from '../../lib/performance-metrics.js';
 import { randomBytes } from 'node:crypto';
-import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { env } from '../../config/env.js';
 import { ReferenceUploadError } from './reference-upload-service.js';
@@ -38,27 +38,82 @@ export async function removeProviderReference(source: string) {
   if (key) await unlink(join(storeDir(), key)).catch(() => {});
 }
 
-export async function createProviderReference(bytes: Buffer, mime: string) {
-  const extension = mimeExtensions[mime as keyof typeof mimeExtensions];
-  if (!extension) throw new ReferenceUploadError('Unsupported reference image format');
-  await mkdir(storeDir(), { recursive: true });
-  let usedBytes = 0;
+// Keys are random, immutable and published by rename. Re-list the shared
+// directory for admission so another process's new file is never hidden by a
+// stale snapshot. Reuse only known metadata, with bounded retention.
+const known = new Map<string, { size: number; expiresAt: number }>();
+let metadataDir = '';
+let refreshAt = 0;
+let listing: { directory: string; usage: Promise<{ bytes: number }> } | undefined;
+
+function providerUsage(directory: string) {
+  if (listing?.directory === directory) return listing.usage;
+  const usage = providerBytes(directory).finally(() => {
+    if (listing?.usage === usage) listing = undefined;
+  });
+  listing = { directory, usage };
+  return usage;
+}
+
+async function providerBytes(directory: string) {
   const started = performance.now();
-  const entries = await readdir(storeDir(), { withFileTypes: true });
+  const now = Date.now();
+  if (metadataDir !== directory || now >= refreshAt) {
+    known.clear();
+    metadataDir = directory;
+    refreshAt = now + 60_000;
+  }
+  const entries = await readdir(directory, { withFileTypes: true });
   let fileCount = 0;
+  let usedBytes = 0;
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     fileCount++;
+    const path = join(directory, entry.name);
+    if (/^\.pending-[a-f0-9]{64}$/.test(entry.name)) {
+      const pending = await stat(path).catch(() => null);
+      if (pending && pending.mtimeMs + PROVIDER_REFERENCE_TTL_MS <= now) await unlink(path).catch(() => {});
+      continue;
+    }
     if (!KEY_PATTERN.test(entry.name)) continue;
-    const reference = await getProviderReference(entry.name);
-    if (reference) usedBytes += reference.size;
+    const cached = known.get(entry.name);
+    if (cached && cached.expiresAt > now) {
+      usedBytes += cached.size;
+      continue;
+    }
+    const info = await stat(path).catch(() => null);
+    if (!info?.isFile()) continue;
+    const expiresAt = info.mtimeMs + PROVIDER_REFERENCE_TTL_MS;
+    if (expiresAt <= now) {
+      await unlink(path).catch(() => {});
+      continue;
+    }
+    if (known.size < 8192) known.set(entry.name, { size: info.size, expiresAt });
+    usedBytes += info.size;
   }
   observeScan('provider', started, fileCount);
+  return { bytes: usedBytes };
+}
+
+export async function createProviderReference(bytes: Buffer, mime: string) {
+  const extension = mimeExtensions[mime as keyof typeof mimeExtensions];
+  if (!extension) throw new ReferenceUploadError('Unsupported reference image format');
+  const directory = storeDir();
+  await mkdir(directory, { recursive: true });
+  const usage = await providerUsage(directory);
   // Do not evict references that an accepted task may still be reading.
-  if (usedBytes + bytes.length > MAX_STORE_BYTES) {
+  if (usage.bytes + bytes.length > MAX_STORE_BYTES) {
     throw new ReferenceUploadError('Temporary reference storage is full', 'reference_storage_full', 503);
   }
+  usage.bytes += bytes.length;
   const key = `${randomBytes(32).toString('hex')}.${extension}`;
-  await writeFile(join(storeDir(), key), bytes, { flag: 'wx', mode: 0o600 });
+  const temporary = join(directory, '.pending-' + randomBytes(32).toString('hex'));
+  try {
+    await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
+    await rename(temporary, join(directory, key));
+  } catch (error) {
+    await unlink(temporary).catch(() => {});
+    throw error;
+  }
   return `${env.APP_BASE_URL.replace(/\/+$/, '')}/v1/ai/provider-references/${key}`;
 }

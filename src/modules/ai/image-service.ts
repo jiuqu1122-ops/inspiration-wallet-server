@@ -36,6 +36,8 @@ import {
 } from './pricing.js';
 import {
   createImageResultFromFile,
+  createImageStagingDirectory,
+  pinImageResult,
   createImageResultFromResponse,
   clearImageResultStorageMirrorPending,
   getImageResult,
@@ -2438,7 +2440,10 @@ async function readLimitedImageBytes(response: Response) {
     }
     chunks.push(value);
   }
-  const bytes = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
+  const first = chunks[0];
+  const bytes = chunks.length === 1 && first
+    ? Buffer.from(first.buffer, first.byteOffset, first.byteLength)
+    : Buffer.concat(chunks, total);
   if (!bytes.length) throw new Error('reference URL returned empty image bytes');
   const headerMime = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() || '';
   const detectedMime = imageMimeFromBytes(bytes);
@@ -2489,6 +2494,26 @@ async function readStorageImageReference<T>(
   }
 }
 
+// One unreferenced timer for the cache. Its callback captures neither a
+// signed URL nor a large encoded value. LRU hits never extend the deadline.
+let referenceExpiry: NodeJS.Timeout | undefined;
+
+function expireImageReferences() {
+  const now = Date.now();
+  let next = Infinity;
+  for (const [source, entry] of imageReferenceCache) {
+    if (entry.expiresAt <= now) imageReferenceCache.delete(source);
+    else next = Math.min(next, entry.expiresAt);
+  }
+  if (!referenceExpiry && Number.isFinite(next)) {
+    referenceExpiry = setTimeout(() => {
+      referenceExpiry = undefined;
+      expireImageReferences();
+    }, next - now);
+    referenceExpiry.unref();
+  }
+}
+
 function readCachedImageReference(source: string) {
   const cached = imageReferenceCache.get(source);
   if (!cached) return undefined;
@@ -2508,6 +2533,7 @@ function cacheImageReference(source: string, dataUrl: string) {
     dataUrl,
     expiresAt: Date.now() + IMAGE_REFERENCE_CACHE_TTL_MS,
   });
+  expireImageReferences();
   while (imageReferenceCache.size > IMAGE_REFERENCE_CACHE_MAX_ENTRIES) {
     const oldest = imageReferenceCache.keys().next().value;
     if (!oldest) break;
@@ -3471,11 +3497,11 @@ export function imageTaskResultContent(provider: AiProviderChannel, secrets: Pro
 }
 
 async function readPublicImageTaskAsset(source: string, timeoutMs: number) {
-  const directory = await mkdtemp(join(tmpdir(), 'inspiration-image-task-'));
+  const directory = await createImageStagingDirectory();
   const path = join(directory, 'result.bin');
   try {
     const staged = await downloadPublicImageReferenceToFile(source, path, timeoutMs, MAX_GENERATED_IMAGE_BYTES);
-    return await createImageResultFromFile(path, staged.mime);
+    return await createImageResultFromFile(path, staged.mime, 'move');
   } catch (error) {
     const status = error instanceof Error ? error.message.match(/reference image HTTP (\d{3})/)?.[1] : undefined;
     if (status) throw Object.assign(error as Error, { status: Number(status) });
@@ -3733,6 +3759,7 @@ async function stageNewApiEditImage(
     milliseconds,
   ) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
   maximumBytes = MAX_IMAGE_REFERENCE_BYTES,
+  forResult = false,
 ): Promise<StagedNewApiEditImage> {
   if (/^data:image\//i.test(source)) {
     const inline = dataUrlImageBytes(source, maximumBytes);
@@ -3745,7 +3772,7 @@ async function stageNewApiEditImage(
     };
   }
 
-  const directory = await mkdtemp(join(tmpdir(), 'inspiration-newapi-ref-'));
+  const directory = forResult ? await createImageStagingDirectory() : await mkdtemp(join(tmpdir(), 'inspiration-newapi-ref-'));
   const path = join(directory, 'reference.bin');
   let lastError: unknown = null;
   try {
@@ -3832,7 +3859,7 @@ async function withImageResultDownloadLogging<T>(
 }
 
 async function stagePublicGeneratedImageResult(source: string, index: number) {
-  const directory = await mkdtemp(join(tmpdir(), 'inspiration-generated-result-'));
+  const directory = await createImageStagingDirectory();
   const path = join(directory, 'result.bin');
   let lastError: unknown = null;
   try {
@@ -3889,56 +3916,71 @@ export async function uploadStoredImageResultToStorage(
     if (await imageResultFallbackStore.getReceipt(key)) return stableUrl;
     throw new Error('generated image mirror could not reopen the stored result');
   }
-  const startedAt = Date.now();
-  console.info(
-    '[image_result_storage_upload_started]',
-    {
-      ...imageResultPersistenceLogFields(context, index, 0),
-      attempt: 0,
-      storageMirrorDurationMs: 0,
-    },
-  );
-  let lastError: unknown = null;
-  for (let attempt = 0; attempt < IMAGE_RESULT_STORAGE_UPLOAD_ATTEMPTS; attempt += 1) {
-    if (attempt > 0) await waitForImageResultRetry(attempt);
-    try {
-      const objectName = await storageService.uploadMedia({
-        namespace: 'generated-images',
-        filename: key,
-        source: stored.path,
-        mime: stored.mime,
-      });
-      // A successful provider upload is already the commit acknowledgement. Avoid
-      // routing the freshly generated image back through /image-results, where
-      // another one or two COS HEAD requests can delay the first desktop preview.
-      // Recovery lookups re-sign this provider URL before returning it again.
-      const downloadUrl = storageService.getDownloadUrl(objectName);
-      console.info('[image_result_storage_upload_complete]', {
-        ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
-        attempt: attempt + 1,
-        storageMirrorDurationMs: Date.now() - startedAt,
-      });
-      return downloadUrl;
-    } catch (error) {
-      lastError = error;
-      console.warn('[image_result_storage_upload_failed]', {
-        ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
-        attempt: attempt + 1,
-        storageMirrorDurationMs: Date.now() - startedAt,
-        final: attempt >= IMAGE_RESULT_STORAGE_UPLOAD_ATTEMPTS - 1,
-        ...safeImageDeliveryError(error),
-      });
+  return uploadVerifiedImage(stableUrl, key, stored, index, context);
+}
+
+async function uploadVerifiedImage(
+  stableUrl: string,
+  key: string,
+  stored: NonNullable<Awaited<ReturnType<typeof getImageResult>>>,
+  index: number,
+  context: ImageResultPersistenceContext,
+) {
+  const pin = await pinImageResult(stored.path);
+  try {
+    const startedAt = Date.now();
+    console.info(
+      '[image_result_storage_upload_started]',
+      {
+        ...imageResultPersistenceLogFields(context, index, 0),
+        attempt: 0,
+        storageMirrorDurationMs: 0,
+      },
+    );
+    let lastError: unknown = null;
+    for (let attempt = 0; attempt < IMAGE_RESULT_STORAGE_UPLOAD_ATTEMPTS; attempt += 1) {
+      if (attempt > 0) await waitForImageResultRetry(attempt);
+      try {
+        const objectName = await storageService.uploadMedia({
+          namespace: 'generated-images',
+          filename: key,
+          source: pin.path,
+          mime: stored.mime,
+        });
+        // A successful provider upload is already the commit acknowledgement. Avoid
+        // routing the freshly generated image back through /image-results, where
+        // another one or two COS HEAD requests can delay the first desktop preview.
+        // Recovery lookups re-sign this provider URL before returning it again.
+        const downloadUrl = storageService.getDownloadUrl(objectName);
+        console.info('[image_result_storage_upload_complete]', {
+          ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
+          attempt: attempt + 1,
+          storageMirrorDurationMs: Date.now() - startedAt,
+        });
+        return downloadUrl;
+      } catch (error) {
+        lastError = error;
+        console.warn('[image_result_storage_upload_failed]', {
+          ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
+          attempt: attempt + 1,
+          storageMirrorDurationMs: Date.now() - startedAt,
+          final: attempt >= IMAGE_RESULT_STORAGE_UPLOAD_ATTEMPTS - 1,
+          ...safeImageDeliveryError(error),
+        });
+      }
     }
+    if (await getImageResult(key)) {
+      console.warn('[image_result_local_fallback_ready]', {
+        ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
+        storageMirrorDurationMs: Date.now() - startedAt,
+        ...safeImageDeliveryError(lastError),
+      });
+      return stableUrl;
+    }
+    throw new ImageResultPersistenceError(lastError);
+  } finally {
+    await pin.release();
   }
-  if (await reopenStoredResult()) {
-    console.warn('[image_result_local_fallback_ready]', {
-      ...imageResultPersistenceLogFields(context, index, Date.now() - startedAt),
-      storageMirrorDurationMs: Date.now() - startedAt,
-      ...safeImageDeliveryError(lastError),
-    });
-    return stableUrl;
-  }
-  throw new ImageResultPersistenceError(lastError);
 }
 
 async function assertAnimatedGif(source: string | Buffer) {
@@ -3972,7 +4014,14 @@ export async function persistGeneratedImageResultLocally(
     return withImageResultDownloadLogging(context, index, async () => {
       const inline = dataUrlImageBytes(trimmed, MAX_GENERATED_IMAGE_BYTES);
       if (context.requireAnimatedGif) await assertAnimatedGif(Buffer.from(inline.bytes.buffer, inline.bytes.byteOffset, inline.bytes.byteLength));
-      return createImageResultFromResponse(new Response(inline.bytes, {
+      // Constructing Response from a Buffer clones all decoded bytes.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(inline.bytes);
+          controller.close();
+        },
+      });
+      return createImageResultFromResponse(new Response(body, {
         headers: {
           'content-type': context.requireAnimatedGif ? 'image/gif' : inline.mime,
           'content-length': String(inline.bytes.byteLength),
@@ -3990,7 +4039,11 @@ export async function persistGeneratedImageResultLocally(
     );
     if (!staged.path) throw new Error('generated image local persistence did not create a file');
     if (context.requireAnimatedGif) await assertAnimatedGif(staged.path);
-    const stableUrl = await createImageResultFromFile(staged.path, context.requireAnimatedGif ? 'image/gif' : staged.mime);
+    // Reconcile independent directories in the same cold-start window.
+    // No receipt is published before the file. rememberVerifiedSource joins
+    // the pending sweep and retains its own validation and error handling.
+    void imageResultFallbackStore.prepare().catch(() => {});
+    const stableUrl = await createImageResultFromFile(staged.path, context.requireAnimatedGif ? 'image/gif' : staged.mime, 'move');
     try {
       await imageResultFallbackStore.rememberVerifiedSource(trimmed, staged.mime, stableUrl);
     } catch (error) {
@@ -4046,14 +4099,13 @@ export function scheduleGeneratedImageResultStorageMirror(
   const started = performance.now();
   const task = (async () => {
     const mirrorStartedAt = Date.now();
-    let mirrorPending = false;
+    markImageResultStorageMirrorPending(key);
     // Receipt-only fallback results have no validated local bytes to mirror.
     // Keep them served by the existing upstream receipt path instead of
     // manufacturing an upload attempt.
     try {
-      if (!await getImageResult(key)) return;
-      markImageResultStorageMirrorPending(key);
-      mirrorPending = true;
+      const stored = await getImageResult(key);
+      if (!stored) return;
       console.info('[image_result_storage_upload_scheduled]',
         {
           ...imageResultPersistenceLogFields(context, index, 0),
@@ -4062,7 +4114,7 @@ export function scheduleGeneratedImageResultStorageMirror(
           storageMirrorDurationMs: 0,
         });
       observeTime(perf.mirrorWait, started);
-      const mirroredUrl = await uploadStoredImageResultToStorage(stableUrl, index, context, false);
+      const mirroredUrl = await uploadVerifiedImage(stableUrl, key, stored, index, context);
       if (mirroredUrl === stableUrl) {
         console.warn('[image_result_storage_upload_failed]', {
           ...imageResultPersistenceLogFields(context, index, Date.now() - mirrorStartedAt),
@@ -4082,7 +4134,7 @@ export function scheduleGeneratedImageResultStorageMirror(
         ...safeImageDeliveryError(error),
       });
     } finally {
-      if (mirrorPending) clearImageResultStorageMirrorPending(key);
+      clearImageResultStorageMirrorPending(key);
       observeTime(perf.mirrorLifetime, started);
       pendingImageStorageMirrors.delete(key);
     }
@@ -4663,8 +4715,8 @@ export async function generateNewApiImages(
     }
     let staged: StagedNewApiEditImage | null = null;
     try {
-      staged = await stageNewApiEditImage(source, index, undefined, MAX_GENERATED_IMAGE_BYTES);
-      output.push(await createImageResultFromFile(staged.path!, staged.mime));
+      staged = await stageNewApiEditImage(source, index, undefined, MAX_GENERATED_IMAGE_BYTES, true);
+      output.push(await createImageResultFromFile(staged.path!, staged.mime, 'move'));
     } catch (error) {
       console.warn('[newapi_image_result_mirror_failed]', {
         provider: provider.name,
@@ -4943,7 +4995,13 @@ function dataUrlImageBytes(source: string, maximumBytes = MAX_IMAGE_REFERENCE_BY
   const match = source.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([a-zA-Z0-9+/=\s]+)$/i);
   if (!match) throw new Error('reference image is not a supported data URL');
   const mime = match[1]!.toLowerCase();
-  const bytes = Buffer.from(match[2]!.replace(/\s+/g, ''), 'base64');
+  const encoded = match[2]!.replace(/\s+/g, '');
+  // Node accepts unpadded input and stops at the first padding character.
+  // Bound even the decoder's temporary allocation for a long padding suffix.
+  const padding = encoded.indexOf('=');
+  const length = padding < 0 ? encoded.length : padding;
+  if (Math.floor(length * 3 / 4) > maximumBytes) throw new Error('reference image size is invalid');
+  const bytes = Buffer.from(encoded.slice(0, length), 'base64');
   if (!bytes.length || bytes.length > maximumBytes) throw new Error('reference image size is invalid');
   return { bytes, mime };
 }

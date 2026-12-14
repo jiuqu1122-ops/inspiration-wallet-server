@@ -71,6 +71,22 @@ export function createImageResultFallbackStore(options: FallbackStoreOptions) {
   let activeRequests = 0;
   let lastPrunedAt = 0;
   let pendingPrune: Promise<void> | undefined;
+  let pendingCapacity: Promise<{ count: number }> | undefined;
+
+  // Concurrent outputs can share the same in-flight listing. Each new
+  // receipt reserves a slot in that snapshot, which is never cached between
+  // batches: API and worker publish independently on the same volume.
+  function receiptCapacity() {
+    if (pendingCapacity) return pendingCapacity;
+    const started = performance.now();
+    pendingCapacity = readdir(directory).then(entries => {
+      let count = 0;
+      for (const name of entries) if (name.endsWith('.enc')) count++;
+      observeScan('capacity', started, count);
+      return { count };
+    }).finally(() => { pendingCapacity = undefined; });
+    return pendingCapacity;
+  }
 
   function resultUrl(key: string) {
     if (!IMAGE_RESULT_KEY_PATTERN.test(key)) throw new ImageDeliveryError('IMAGE_RESULT_NOT_FOUND', 404);
@@ -162,11 +178,9 @@ export function createImageResultFallbackStore(options: FallbackStoreOptions) {
     const destination = join(directory, `${key}.enc`);
     // Prevent receipt growth from being unbounded during a storage outage.
     if (!await stat(destination).catch(() => null)) {
-      const started = performance.now();
-      const entries = await readdir(directory);
-      const count = entries.filter(name => name.endsWith('.enc')).length;
-      observeScan('capacity', started, count);
-      if (count >= MAX_RECEIPTS) throw new ImageDeliveryError('IMAGE_FALLBACK_CAPACITY');
+      const capacity = await receiptCapacity();
+      if (capacity.count >= MAX_RECEIPTS) throw new ImageDeliveryError('IMAGE_FALLBACK_CAPACITY');
+      capacity.count++;
     }
     const receipt: FallbackReceipt = { version: 1, key, source, mime, createdAt: now(), expiresAt: now() + ttlMs };
     const ciphertext = encrypt(receipt);
@@ -291,5 +305,5 @@ export function createImageResultFallbackStore(options: FallbackStoreOptions) {
     finally { probe.body.destroy(); probe.close(); }
   }
 
-  return { resultUrl, keyFromUrl, rememberVerifiedSource, getReceipt, openSource, createFallback };
+  return { resultUrl, keyFromUrl, rememberVerifiedSource, getReceipt, openSource, createFallback, prepare: prune };
 }

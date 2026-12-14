@@ -16,7 +16,7 @@ import {
   listWalletImageModels,
 } from './image-service.js';
 import { getVideoRequestByClientId, getVideoTaskForUser } from './video-task-service.js';
-import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { readdir, stat, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { env } from '../../config/env.js';
@@ -168,15 +168,24 @@ const imageResultQuerySchema = z.object({
   redirect: z.enum(['0', '1']).optional(),
 }).passthrough();
 
+const MAX_LEGACY_REFERENCES = 13;
 const referenceUploadSchema = z.object({
   images: z.array(z.object({
     filename: z.string().trim().min(1).max(255),
     mime: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
     data: z.string().min(1).max(16_000_000),
-  }).strict()).min(1).max(13),
+  }).strict()).min(1).max(MAX_LEGACY_REFERENCES),
 }).strict();
 
-const referenceShares = new Map<string, string[]>();
+let nextReferenceSweep = 0;
+let sweepingReferences = false;
+
+function scheduleReferenceSweep(directory: string) {
+  if (sweepingReferences || Date.now() < nextReferenceSweep) return;
+  sweepingReferences = true;
+  nextReferenceSweep = Date.now() + 60_000;
+  void pruneReferenceCache(directory).finally(() => { sweepingReferences = false; });
+}
 
 async function pruneReferenceCache(directory: string) {
   const expiresBefore = Date.now() - env.IMAGE_RESULT_TTL_MINUTES * 60_000;
@@ -569,8 +578,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
         return reply.code(400).send({ error: 'invalid_request', message: 'Reference image upload is invalid' });
       }
       const cacheDir = join(env.IMAGE_RESULT_STORE_DIR, 'reference-images');
-      await mkdir(cacheDir, { recursive: true });
-      void pruneReferenceCache(cacheDir);
+      scheduleReferenceSweep(cacheDir);
       const shareId = randomUUID();
       const names: string[] = [];
       const urls: string[] = [];
@@ -582,12 +590,12 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
           }
           const extension = image.mime === 'image/jpeg' ? 'jpg' : image.mime.slice('image/'.length);
           const filename = `${shareId}-${index}.${extension}`;
-          const localPath = join(cacheDir, filename);
-          await writeFile(localPath, bytes, { flag: 'wx' });
+          // Both storage providers accept the decoded bytes directly. The
+          // local directory is now used only to age out pre-upgrade files.
           const name = await storageService.uploadMedia({
             namespace: 'reference-images',
             filename,
-            source: localPath,
+            source: bytes,
             mime: image.mime,
           });
           names.push(name);
@@ -599,7 +607,6 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
           }
           urls.push(url);
         }
-        referenceShares.set(shareId, names);
         return { shareId, urls };
       } catch (error) {
         await Promise.all(names.map(name => storageService.delete(name).catch(() => false)));
@@ -615,9 +622,16 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
     async (request, reply) => {
       const rawShareId = (request.params as { shareId?: unknown }).shareId;
       const shareId = typeof rawShareId === 'string' ? rawShareId : '';
-      const names = referenceShares.get(shareId) || [];
-      referenceShares.delete(shareId);
-      await Promise.all(names.map(name => storageService.delete(name).catch(() => false)));
+      if (!z.string().uuid().safeParse(shareId).success) return reply.code(204).send();
+      // Match only the legacy numbered object keys. The exact keys use the
+      // unique index and also survive restarts and late DELETE after expiry.
+      const keys = Array.from({ length: MAX_LEGACY_REFERENCES }, (_, i) =>
+        ['png', 'jpg', 'webp', 'gif'].map(ext => 'reference-images/' + shareId + '-' + i + '.' + ext)).flat();
+      const owned = await app.prisma.referenceUpload.findMany({
+        where: { userId: request.user.sub, status: 'UPLOADED', objectKey: { in: keys } },
+        select: { objectKey: true },
+      });
+      await Promise.all(owned.map(({ objectKey }) => storageService.delete(objectKey).catch(() => false)));
       return reply.code(204).send();
     },
   );
