@@ -1,3 +1,4 @@
+import { observeTime, perf } from '../../lib/performance-metrics.js';
 import { randomUUID } from 'node:crypto';
 import { Prisma, type AiVideoTask, type PrismaClient } from '@prisma/client';
 import { decryptProviderSecrets, openProviderData, sealProviderData } from '../../lib/provider-secrets.js';
@@ -397,6 +398,8 @@ export async function findVideoSettlementCandidate(prisma: PrismaClient) {
 }
 
 export async function recoverVideoSettlement(prisma: PrismaClient) {
-  const request = await findVideoSettlementCandidate(prisma);
+  const started = performance.now();
+  const request = await findVideoSettlementCandidate(prisma)
+    .finally(() => observeTime(perf.videoCandidate, started));
   if (request) await settleVideoRequestIfTerminal(prisma, request.id);
 }

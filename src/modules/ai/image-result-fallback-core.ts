@@ -1,3 +1,4 @@
+import { observeScan } from '../../lib/performance-metrics.js';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -135,15 +136,19 @@ export function createImageResultFallbackStore(options: FallbackStoreOptions) {
     if (lastPrunedAt && now() - lastPrunedAt < 60_000) return;
     pendingPrune = (async () => {
       await mkdir(directory, { recursive: true, mode: 0o700 });
+      const started = performance.now();
       const files = await readdir(directory, { withFileTypes: true });
+      let fileCount = 0;
       for (const entry of files) {
         if (!entry.isFile()) continue;
+        fileCount++;
         const pending = /^\.pending-/.test(entry.name);
         if (!pending && !IMAGE_RESULT_KEY_PATTERN.test(entry.name.replace(/\.enc$/, ''))) continue;
         const path = join(directory, entry.name);
         const info = await stat(path).catch(() => null);
         if (info && info.mtimeMs + (pending ? 10 * 60_000 : ttlMs) <= now()) await rm(path, { force: true });
       }
+      observeScan('receipt', started, fileCount);
       lastPrunedAt = now();
     })().finally(() => { pendingPrune = undefined; });
     return pendingPrune;
@@ -157,7 +162,10 @@ export function createImageResultFallbackStore(options: FallbackStoreOptions) {
     const destination = join(directory, `${key}.enc`);
     // Prevent receipt growth from being unbounded during a storage outage.
     if (!await stat(destination).catch(() => null)) {
-      const count = (await readdir(directory)).filter(name => name.endsWith('.enc')).length;
+      const started = performance.now();
+      const entries = await readdir(directory);
+      const count = entries.filter(name => name.endsWith('.enc')).length;
+      observeScan('capacity', started, count);
       if (count >= MAX_RECEIPTS) throw new ImageDeliveryError('IMAGE_FALLBACK_CAPACITY');
     }
     const receipt: FallbackReceipt = { version: 1, key, source, mime, createdAt: now(), expiresAt: now() + ttlMs };

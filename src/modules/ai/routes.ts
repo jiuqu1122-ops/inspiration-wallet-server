@@ -1,3 +1,4 @@
+import { observeScan, perf } from '../../lib/performance-metrics.js';
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { executeWalletMusicGeneration, getWalletMusicGenerationByRequest } from './music-service.js';
@@ -179,11 +180,17 @@ const referenceShares = new Map<string, string[]>();
 
 async function pruneReferenceCache(directory: string) {
   const expiresBefore = Date.now() - env.IMAGE_RESULT_TTL_MINUTES * 60_000;
-  for (const entry of await readdir(directory).catch(() => [] as string[])) {
+  const started = performance.now();
+  const entries = await readdir(directory).catch(() => [] as string[]);
+  let fileCount = 0;
+  for (const entry of entries) {
     const path = join(directory, entry);
     const info = await stat(path).catch(() => null);
-    if (info?.isFile() && info.mtimeMs < expiresBefore) await unlink(path).catch(() => {});
+    if (!info?.isFile()) continue;
+    fileCount++;
+    if (info.mtimeMs < expiresBefore) await unlink(path).catch(() => {});
   }
+  observeScan('reference', started, fileCount);
 }
 
 export const normalizeImageRequestBody = (body: unknown) => imageSchema.parse(body);
@@ -277,6 +284,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
       const parsed = taskParamsSchema.safeParse(request.params);
       if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', message: 'Invalid task ID' });
       const taskId = parsed.data.taskId;
+      perf.sseStartQueries++;
       const initial = await findTaskStreamStart(app.prisma, request.user.sub, taskId);
       if (!initial) return reply.code(404).send({ error: 'not_found', message: '任务不存在或已过期' });
       if (initial.protocolVersion !== 2) return reply.code(409).send({ error: 'event_stream_unavailable', message: 'Use the task snapshot for protocol v1' });
@@ -320,6 +328,7 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
           }
           if (closed) break;
           if (events.length >= 128) continue;
+          perf.sseStatusQueries++;
           const current = await findTaskStreamStatus(app.prisma, request.user.sub, taskId);
           if (!current || current.archivedAt || (['SUCCEEDED', 'FAILED', 'CANCELLED'].includes(current.status) && cursor >= current.lastEventSequence)) break;
           if (Date.now() - heartbeatAt > 15_000) {

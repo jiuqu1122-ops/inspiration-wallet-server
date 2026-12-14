@@ -1,3 +1,4 @@
+import { observeScan } from '../../lib/performance-metrics.js';
 import { randomBytes } from 'node:crypto';
 import { copyFile, open, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -74,10 +75,14 @@ async function pruneImageResults(force = false) {
   if (pendingPrune) return pendingPrune;
   pendingPrune = (async () => {
     await mkdir(env.IMAGE_RESULT_STORE_DIR, { recursive: true });
+    const started = performance.now();
     const entries = await readdir(env.IMAGE_RESULT_STORE_DIR, { withFileTypes: true });
     const files: Array<{ name: string; size: number; mtimeMs: number }> = [];
+    let fileCount = 0;
     for (const entry of entries) {
-      if (!entry.isFile() || !RESULT_KEY_PATTERN.test(entry.name)) continue;
+      if (!entry.isFile()) continue;
+      fileCount++;
+      if (!RESULT_KEY_PATTERN.test(entry.name)) continue;
       const path = join(env.IMAGE_RESULT_STORE_DIR, entry.name);
       const info = await stat(path).catch(() => null);
       if (!info) continue;
@@ -94,6 +99,7 @@ async function pruneImageResults(force = false) {
       await rm(join(env.IMAGE_RESULT_STORE_DIR, file.name), { force: true }).catch(() => {});
       total -= file.size;
     }
+    observeScan('result', started, fileCount);
     lastPrunedAt = now;
   })().finally(() => {
     pendingPrune = null;

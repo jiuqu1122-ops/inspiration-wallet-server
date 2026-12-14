@@ -1,3 +1,4 @@
+import { observeTime, perf, registerImageGauges } from '../../lib/performance-metrics.js';
 // MODEL_CATALOG_STABILITY_PATCH_V1
 import { configuredCatalogFallback } from './configured-catalog-fallback.js';
 import { imageRecoveryDiagnostic } from './image-recovery-diagnostic.js';
@@ -591,7 +592,23 @@ export class ImageResultPersistenceError extends Error {
   }
 }
 
-const pendingImageStorageMirrors = new Map<string, Promise<void>>();
+const pendingImageStorageMirrors = new Map<string, { task: Promise<void>; started: number }>();
+
+registerImageGauges(() => {
+  const now = Date.now();
+  let referenceBytes = 0;
+  let expiredReferenceBytes = 0;
+  // Values are ASCII data URLs. Count stored encoded bytes, without decoding
+  // or allocating buffers, refreshing LRU order or purging expired entries.
+  for (const [source, value] of imageReferenceCache) {
+    const bytes = Buffer.byteLength(source) + value.dataUrl.length;
+    referenceBytes += bytes;
+    if (value.expiresAt <= now) expiredReferenceBytes += bytes;
+  }
+  const oldest = pendingImageStorageMirrors.values().next().value;
+  return { referenceBytes, expiredReferenceBytes, mirrorPending: pendingImageStorageMirrors.size,
+    oldestMirrorMs: oldest ? Math.round(performance.now() - oldest.started) : 0 };
+});
 
 class UpstreamImageError extends Error {
   constructor(
@@ -4023,8 +4040,10 @@ export function scheduleGeneratedImageResultStorageMirror(
   const key = new URL(stableUrl).pathname.split('/').filter(Boolean).pop();
   if (!key) return Promise.resolve();
   const existing = pendingImageStorageMirrors.get(key);
-  if (existing) return existing;
+  if (existing) return existing.task;
 
+  perf.mirrorScheduled++;
+  const started = performance.now();
   const task = (async () => {
     const mirrorStartedAt = Date.now();
     let mirrorPending = false;
@@ -4042,6 +4061,7 @@ export function scheduleGeneratedImageResultStorageMirror(
           storageMirrorScheduled: true,
           storageMirrorDurationMs: 0,
         });
+      observeTime(perf.mirrorWait, started);
       const mirroredUrl = await uploadStoredImageResultToStorage(stableUrl, index, context, false);
       if (mirroredUrl === stableUrl) {
         console.warn('[image_result_storage_upload_failed]', {
@@ -4063,15 +4083,16 @@ export function scheduleGeneratedImageResultStorageMirror(
       });
     } finally {
       if (mirrorPending) clearImageResultStorageMirrorPending(key);
+      observeTime(perf.mirrorLifetime, started);
       pendingImageStorageMirrors.delete(key);
     }
   })();
-  pendingImageStorageMirrors.set(key, task);
+  pendingImageStorageMirrors.set(key, { task, started });
   return task;
 }
 
 export async function waitForGeneratedImageResultStorageMirrors() {
-  await Promise.all(pendingImageStorageMirrors.values());
+  await Promise.all(Array.from(pendingImageStorageMirrors.values(), entry => entry.task));
 }
 
 export async function persistGeneratedImageResultsAndScheduleMirrors(

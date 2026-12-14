@@ -1,7 +1,9 @@
+import { startPerformanceMetrics } from './lib/performance-metrics.js';
 import { buildApp } from './app.js';
 import { env } from './config/env.js';
 
 const app = await buildApp();
+startPerformanceMetrics('api');
 
 const shutdown = async (signal: string) => {
   app.log.info({ signal }, 'Shutting down');

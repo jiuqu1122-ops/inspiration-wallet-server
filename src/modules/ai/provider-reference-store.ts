@@ -1,3 +1,4 @@
+import { observeScan } from '../../lib/performance-metrics.js';
 import { randomBytes } from 'node:crypto';
 import { mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -42,11 +43,17 @@ export async function createProviderReference(bytes: Buffer, mime: string) {
   if (!extension) throw new ReferenceUploadError('Unsupported reference image format');
   await mkdir(storeDir(), { recursive: true });
   let usedBytes = 0;
-  for (const entry of await readdir(storeDir(), { withFileTypes: true })) {
-    if (!entry.isFile() || !KEY_PATTERN.test(entry.name)) continue;
+  const started = performance.now();
+  const entries = await readdir(storeDir(), { withFileTypes: true });
+  let fileCount = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    fileCount++;
+    if (!KEY_PATTERN.test(entry.name)) continue;
     const reference = await getProviderReference(entry.name);
     if (reference) usedBytes += reference.size;
   }
+  observeScan('provider', started, fileCount);
   // Do not evict references that an accepted task may still be reading.
   if (usedBytes + bytes.length > MAX_STORE_BYTES) {
     throw new ReferenceUploadError('Temporary reference storage is full', 'reference_storage_full', 503);

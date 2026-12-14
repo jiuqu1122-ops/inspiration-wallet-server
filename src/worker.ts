@@ -1,3 +1,4 @@
+import { observeTime, perf, startPerformanceMetrics } from './lib/performance-metrics.js';
 import { hostname } from 'node:os';
 import { writeFile } from 'node:fs/promises';
 import { AiTaskStatus, PrismaClient } from '@prisma/client';
@@ -215,6 +216,7 @@ async function updateHealthFile() {
 
 async function main() {
   await prisma.$connect();
+  startPerformanceMetrics('worker');
   await recoverStaleTasks();
   await recoverStaleRequests();
   let lastCleanupAt = 0;
@@ -260,7 +262,9 @@ async function main() {
     }
     if (Date.now() - lastCleanupAt > 60 * 60_000) {
       const retentionMs = env.AI_TASK_RETENTION_DAYS * 24 * 60 * 60_000;
-      const cleaned = await cleanupCompletedAiTasks(prisma, new Date(Date.now() - retentionMs));
+      const started = performance.now();
+      const cleaned = await cleanupCompletedAiTasks(prisma, new Date(Date.now() - retentionMs))
+        .finally(() => observeTime(perf.archive, started));
       if (cleaned.count > 0) log('tasks_cleaned', { count: cleaned.count });
       lastCleanupAt = Date.now();
     }
