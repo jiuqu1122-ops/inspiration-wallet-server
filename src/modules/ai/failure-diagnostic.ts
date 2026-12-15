@@ -11,6 +11,7 @@ const KNOWN_MESSAGES: Record<string, string> = {
   PROVIDER_QUOTA_EXCEEDED: '上游额度不足，请管理员检查该渠道分组及余额',
   PROVIDER_CONTENT_REJECTED: '上游安全策略拒绝了提示词或参考图片',
   PROVIDER_INVALID_REQUEST: '上游拒绝请求参数，请核对模型规格及素材要求',
+  PROVIDER_REASONING_EFFORT_REJECTED: '上游拒绝了所选的推理强度，请核对该模型和渠道的档位及接口协议',
   PROVIDER_PROMPT_TOO_LONG: '\u63d0\u793a\u8bcd\u8d85\u8fc7\u5f53\u524d\u6a21\u578b\u6216\u751f\u56fe\u6e20\u9053\u652f\u6301\u7684\u957f\u5ea6\u4e0a\u9650',
   PROVIDER_IMAGE_URL_BLOCKED: '渠道拒绝参考图片 URL，请配置渠道确认支持的 Data URL 或允许的公开 HTTPS 图片地址',
   PROVIDER_SERVER_ERROR: '上游服务返回错误',
@@ -25,6 +26,7 @@ const KNOWN_MESSAGES: Record<string, string> = {
 const SAFE_STAGES = new Set(['image_generation', 'text_request', 'video_submit', 'video_task', 'result_persistence', 'request_recovery',
   'canvas_layer_source', 'canvas_layer_submit', 'canvas_layer_result', 'canvas_layer_download', 'canvas_layer_decode']);
 const SAFE_CAUSE_CODES = new Set([
+  'REASONING_EFFORT_REJECTED',
   'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ENOSPC', 'EACCES', 'ENOENT',
   'EHOSTUNREACH', 'ENETUNREACH',
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
@@ -221,7 +223,10 @@ export function buildFailureDiagnostic(
     const match = text.match(/(?:\bHTTP\s+|upstream\s+error\s*:\s*)(4\d\d|5\d\d)\b/i);
     if (match) httpStatus = Number(match[1]);
   }
-  if (/Image URL is blocked|图片\s*URL\s*不符合安全策略/i.test(text)) {
+  if (context.stage === 'text_request' && causeCode === 'REASONING_EFFORT_REJECTED') {
+    code = 'PROVIDER_REASONING_EFFORT_REJECTED';
+  }
+  else if (/Image URL is blocked|图片\s*URL\s*不符合安全策略/i.test(text)) {
     code = 'PROVIDER_IMAGE_URL_BLOCKED';
     httpStatus = 400;
   }

@@ -1,16 +1,20 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
+import { json } from 'node:stream/consumers';
 import { PGlite } from '@electric-sql/pglite';
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket';
 import { PrismaClient } from '@prisma/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { encryptProviderSecrets } from '../src/lib/provider-secrets.js';
+import { readFailureDiagnostic } from '../src/modules/ai/failure-diagnostic.js';
+import { runClaimedModelTask } from '../src/modules/ai/model-task-runner.js';
+import { claimNextAiTask, createAiTask } from '../src/modules/ai/task-service.js';
 import { executeWalletAgentChat } from '../src/modules/ai/service.js';
 
 // Only the URL guard is bypassed for this loopback fixture. Model POSTs use the
 // real HTTP client, response parser, retry loop and wallet transactions.
-vi.mock('../src/modules/providers/url.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/modules/providers/url.js')>(),
+vi.mock(import('../src/modules/providers/url.js'), async importOriginal => ({
+  ...await importOriginal(),
   assertPublicProviderUrl: async (value: string) => {
     if (new URL(value).hostname !== '127.0.0.1') throw new Error('Only the local HTTP fixture is permitted');
   },
@@ -24,9 +28,7 @@ type Call = { path: string; body: Record<string, unknown>; at: number };
 let calls: Call[] = [];
 let respond: (response: ServerResponse, call: Call) => void;
 const server = createServer(async (request, response) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(Buffer.from(chunk));
-  const call = { path: request.url ?? '', body: JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>, at: Date.now() };
+  const call = { path: request.url ?? '', body: await json(request) as Record<string, unknown>, at: Date.now() };
   calls.push(call);
   respond(response, call);
 });
@@ -54,7 +56,8 @@ async function fixture(name: string, routes = 1, channelUrl = baseUrl) {
   calls = [];
   await prisma.user.create({ data: { id: name, wallet: { create: { availableCredits: 100 } } } });
   const model = await prisma.aiModel.create({ data: { canonicalModelKey: `retry-${name}`, displayName: name,
-    modality: 'chat', billingType: 'request', routingMode: 'MANAGED', enabled: true, visible: true, status: 'PUBLISHED' } });
+    modality: 'chat', billingType: 'request', routingMode: 'MANAGED', enabled: true, visible: true, status: 'PUBLISHED',
+    capabilities: { supportedReasoningEfforts: ['high', 'ultra'] } } });
   for (let index = 0; index < routes; index += 1) {
     const provider = await prisma.aiProviderChannel.create({ data: { name: `${name}-${index}`, kind: 'OPENAI_COMPATIBLE',
       baseUrl: `${channelUrl}/route-${index}`, capabilities: ['LLM'], apiKeyLast4: 'test',
@@ -96,6 +99,165 @@ async function billing(userId: string) {
 }
 
 describe('wallet model retry through a real local HTTP upstream', () => {
+  it('keeps the selected effort on Responses when the upstream accepts only a subset of advertised levels', async () => {
+    const input = await fixture('responses-effort');
+    const levels = ['high', 'xhigh', 'max', 'ultra'] as const;
+    await prisma.aiModel.update({ where: { canonicalModelKey: input.model },
+      data: { capabilities: { chatProtocol: 'responses', supportedReasoningEfforts: [...levels] } } });
+    respond = (response, call) => {
+      const reasoning = call.body.reasoning as { effort?: string } | undefined;
+      if (!['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(reasoning?.effort ?? '')) {
+        response.writeHead(400, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ error: { type: 'invalid_request_error',
+          message: `Invalid value: '${reasoning?.effort}'. Supported values are: none, minimal, low, medium, high, xhigh, max.` } }));
+        return;
+      }
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.end('data: ' + JSON.stringify({ type: 'response.completed', response: {
+        id: 'resp_test', status: 'completed', usage: { input_tokens: 4, output_tokens: 2, total_tokens: 6 },
+        output: [{ type: 'message', content: [{ type: 'output_text', text: 'finished' }] }],
+      } }) + '\n\n');
+    };
+    for (const reasoningEffort of levels) {
+      const request = executeWalletAgentChat(prisma, {
+        ...input, clientRequestId: input.clientRequestId + '-' + reasoningEffort, reasoningEffort,
+      });
+      if (reasoningEffort === 'ultra') {
+        await expect(request).rejects.toThrow('HTTP 400[REASONING_EFFORT_REJECTED]');
+      } else {
+        await expect(request).resolves.toMatchObject({ choices: [{ message: { content: 'finished' } }] });
+      }
+    }
+    expect(calls).toHaveLength(levels.length);
+    expect(calls).toMatchObject(levels.map(effort => ({ path: '/route-0/v1/responses',
+      body: { model: 'same-selected-model', stream: true, reasoning: { effort } } })));
+    expect(await billing(input.userId)).toEqual({ charged: 3, released: 1, requests: 4, settled: 3 });
+  });
+
+  it('rechecks a queued effort against revocation before reserving and still accepts other enabled efforts', async () => {
+    const input = await fixture('revoked-after-admission');
+    const { task } = await createAiTask(prisma, input.userId, {
+      type: 'agent_chat', protocolVersion: 2, requestId: input.clientRequestId,
+      payload: { model: input.model, messages: input.messages, usageContext: 'chat', reasoningEffort: 'ultra' },
+    });
+    await prisma.aiModel.update({ where: { canonicalModelKey: input.model },
+      data: { capabilities: { supportedReasoningEfforts: ['high'] } } });
+    respond = response => succeed(response);
+    const workerId = 'revocation-worker';
+    const claimed = await claimNextAiTask(prisma, workerId);
+    expect(claimed?.id).toBe(task.id);
+    expect(await runClaimedModelTask(prisma, claimed!, { taskId: task.id, workerId,
+      attemptId: claimed!.attemptId!, leaseToken: claimed!.leaseToken! })).toBe('failed');
+    expect((await prisma.aiTask.findUniqueOrThrow({ where: { id: task.id } })).error)
+      .toMatchObject({ code: 'REASONING_EFFORT_UNAVAILABLE' });
+    expect(calls).toHaveLength(0);
+    expect(await billing(input.userId)).toEqual({ charged: 0, released: 0, requests: 0, settled: 0 });
+    await executeWalletAgentChat(prisma, { ...input, clientRequestId: 'still-enabled', reasoningEffort: 'high' });
+    expect(calls.map(call => call.body.reasoning_effort)).toEqual(['high']);
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
+  });
+
+  it('releases a failed v2 task once and sends a safe refusal through the durable event and snapshot', async () => {
+    const input = await fixture('private-channel');
+    const submission = { type: 'agent_chat', protocolVersion: 2, requestId: input.clientRequestId,
+      payload: { model: input.model, messages: input.messages, usageContext: 'chat', reasoningEffort: 'ultra' } } as const;
+    const { task } = await createAiTask(prisma, input.userId, submission);
+    const workerId = 'reasoning-test-worker';
+    const claimed = await claimNextAiTask(prisma, workerId);
+    expect(claimed?.id).toBe(task.id);
+    respond = response => {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { code: 'unsupported_value', param: 'reasoning_effort', message: 'private text' } }));
+    };
+    expect(await runClaimedModelTask(prisma, claimed!, { taskId: task.id, workerId,
+      attemptId: claimed!.attemptId!, leaseToken: claimed!.leaseToken! })).toBe('failed');
+    expect((await createAiTask(prisma, input.userId, submission)).created).toBe(false);
+    expect(calls).toHaveLength(1);
+    const snapshot = await prisma.aiTask.findUniqueOrThrow({ where: { id: task.id },
+      select: { error: true, events: { where: { type: 'task.failed' } }, aiRequest: { select: { failureDiagnostic: true } } } });
+    expect(snapshot.error).toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+    expect(snapshot.error).toHaveProperty('message', expect.stringContaining('HTTP 400[REASONING_EFFORT_REJECTED]'));
+    expect(JSON.stringify(snapshot.error)).not.toMatch(/private-channel|private text/);
+    expect(snapshot.events.map(event => event.payload)).toEqual([{
+      error: snapshot.error, upstreamOutcome: 'failed', billingStatus: 'released',
+    }]);
+    expect(readFailureDiagnostic(snapshot.aiRequest?.failureDiagnostic)).toMatchObject({
+      httpStatus: 400, code: 'PROVIDER_REASONING_EFFORT_REJECTED',
+    });
+    expect(await billing(input.userId)).toEqual({ charged: 0, released: 1, requests: 1, settled: 0 });
+  });
+
+  it.each([400, 422, 502])('moves a confirmed effort rejection (%i) to the next configured route without changing effort', async status => {
+    const input = await fixture('refused-effort-' + status, 2); fastBackoff();
+    respond = (response, call) => {
+      if (call.path.includes('/route-1/')) return succeed(response);
+      response.writeHead(status, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { code: 'unsupported_value', param: 'reasoning_effort', message: 'private text' } }));
+    };
+    await executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'ultra' });
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-1/v1/chat/completions']);
+    for (const call of calls) expect(call.body).toMatchObject({
+      model: 'same-selected-model', reasoning_effort: 'ultra', stream_options: { include_usage: true },
+    });
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
+  });
+
+  it('preserves an upstream 400 in the released order despite the Wallet 502 envelope', async () => {
+    const input = await fixture('effort-diagnostic');
+    respond = response => {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: "Unsupported value for 'reasoning.effort': private text" } }));
+    };
+    const completion = executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'high' });
+    await expect(completion).rejects.toMatchObject({ code: 'provider_request_failed', statusCode: 502 });
+    await expect(completion).rejects.toThrow(/HTTP 400.*推理强度/);
+    expect(calls).toHaveLength(1);
+    const request = await prisma.aiRequest.findFirstOrThrow({ where: { userId: input.userId } });
+    expect(readFailureDiagnostic(request.failureDiagnostic)).toMatchObject({
+      httpStatus: 400, code: 'PROVIDER_REASONING_EFFORT_REJECTED', causeCode: 'REASONING_EFFORT_REJECTED',
+    });
+    expect(JSON.stringify(request.failureDiagnostic)).not.toContain('private text');
+    expect(await billing(input.userId)).toEqual({ charged: 0, released: 1, requests: 1, settled: 0 });
+  });
+
+  it.each(['tools', undefined])('does not misclassify a transient 502 with param %s or lose the effort', async param => {
+    const input = await fixture('generic-502-' + param, 2); fastBackoff();
+    respond = response => {
+      if (calls.length > 1) return succeed(response);
+      response.writeHead(502, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { param, message: 'invalid schema, reasoning_effort unchanged' } }));
+    };
+    await executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'ultra' });
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-0/v1/chat/completions']);
+    expect(calls[1]!.body).toEqual(calls[0]!.body);
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
+  });
+
+  it('preserves the actual HTTP status for other errors without blaming the effort', async () => {
+    const input = await fixture('auth-error');
+    respond = response => refuse(response, 403);
+    await expect(executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'ultra' })).rejects.toMatchObject({
+      code: 'provider_request_failed', statusCode: 502,
+    });
+    const request = await prisma.aiRequest.findFirstOrThrow({ where: { userId: input.userId } });
+    expect(readFailureDiagnostic(request.failureDiagnostic)).toMatchObject({ httpStatus: 403, code: 'PROVIDER_AUTH_FAILED' });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('keeps legacy stream_options negotiation even when an effort is selected', async () => {
+    const input = await fixture('stream-options');
+    respond = response => {
+      if (calls.length > 1) return succeed(response);
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { param: 'stream_options', message: 'unknown parameter' } }));
+    };
+    await executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'ultra' });
+    expect(calls.map(call => call.body.reasoning_effort)).toEqual(['ultra', 'ultra']);
+    expect(calls[0]!.body.stream_options).toEqual({ include_usage: true });
+    expect(calls[1]!.body).not.toHaveProperty('stream_options');
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
+  });
+
   it('allows five extra attempts for 503 and settles no failed response', async () => {
     const input = await fixture('six-transient', 2); fastBackoff();
     respond = response => refuse(response, 503);

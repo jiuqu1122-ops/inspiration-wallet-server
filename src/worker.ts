@@ -176,6 +176,9 @@ async function executeTask(task: ClaimedAiTask) {
       durationMs: progress.durationMs,
       firstChunkMs: progress.firstChunkMs,
       upstreamStatus: progress.upstreamStatus,
+      chatProtocol: progress.chatProtocol,
+      reasoningEffort: progress.reasoningEffort,
+      effortRejected: progress.effortRejected,
     });
   };
 

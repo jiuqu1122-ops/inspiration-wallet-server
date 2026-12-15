@@ -7,7 +7,7 @@ import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
 import { MIN_AI_IMAGE_TAGS, normalizeImageTagAnalysis } from './tag-analysis.js';
 import { extractChatTokenUsage } from './chat-pricing.js';
-import { chatModelSettings, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
+import { chatModelSettings, reasoningEfforts, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
 import { buildResponsesBody, ResponsesProjection } from './responses-adapter.js';
 import { creditDecimal } from '../wallets/credit-amount.js';
 import { createAgentChatReferenceImageResolver, ReferenceUploadError } from './reference-upload-service.js';
@@ -66,8 +66,9 @@ export class CloudAiError extends Error {
     public readonly code: string,
     message: string,
     public readonly statusCode: number,
+    options?: ErrorOptions,
   ) {
-    super(message);
+    super(message, options);
     this.name = 'CloudAiError';
   }
 }
@@ -341,9 +342,72 @@ function scalarString(value: unknown) {
   return '';
 }
 
-function upstreamErrorDetail(status: number, text: string, redactInlineImages: boolean) {
+// The initial Chat 400/422 can be a compatibility negotiation. Inspect only a
+// bounded error body and keep the HTTP status even if that stream is broken.
+async function readAgentErrorBody(response: Response) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  let expired = false;
+  const timeout = setTimeout(() => {
+    expired = true;
+    void reader.cancel().catch(() => undefined);
+  }, Math.min(10_000, env.AI_UPSTREAM_IDLE_TIMEOUT_MS));
+  try {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) return expired ? '' : Buffer.concat(chunks).toString('utf8');
+      size += value.byteLength;
+      if (size > 64 * 1024) {
+        void reader.cancel().catch(() => undefined);
+        return '';
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timeout);
+    reader.releaseLock();
+  }
+}
+
+// Some gateways wrap parameter refusals in 502. In the absence of a structured
+// parameter, require a refusal directly tied to the field. Merely echoing the
+// setting alongside an unrelated failure must not disable normal retries.
+function rejectsReasoningEffort(status: number, param: string, code: string, message: string, effort: ReasoningEffort) {
+  if (status !== 400 && status !== 422 && status !== 502) return false;
+  if (param && !/^reasoning[._]effort$/i.test(param)) return false;
+  if (/^(unsupported|invalid)_reasoning_effort$/i.test(code)) return true;
+  if (param) {
+    return status !== 502 || /^(?:invalid|unsupported|unknown|unrecognized)_(?:value|parameter|argument|request_error)$/i.test(code)
+      || /unsupported|not supported|does not support|invalid value|unknown parameter|unrecognized|不支持|无效/i.test(message);
+  }
+  const detail = message.replace(/['"‘’“”\x60]/gu, '').replace(/\s+/g, ' ');
+  // A gateway can omit param and name only the invalid value. Require a
+  // corroborating effort list; a model name or a value in the list is not a rejection.
+  if (status !== 502 && /^(?:invalid_request_error|invalid_value|unsupported_value)$/i.test(code)) {
+    const rejected = /\b(?:unsupported|invalid) value\s*:\s*([a-z]+)\b/i.exec(detail)?.[1];
+    const list = /\bsupported values(?: are)?\s*:\s*([^.;]+)/i.exec(detail)?.[1];
+    if (rejected?.toLowerCase() === effort && list) {
+      const allowed = new Set(list.toLowerCase().match(/[a-z0-9_-]+/g));
+      allowed.delete('and');
+      allowed.delete('or');
+      if (!allowed.has(effort) && allowed.size >= 2
+        && reasoningEfforts.filter(level => allowed.has(level)).length === allowed.size) return true;
+    }
+  }
+  return /(?:\b(?:invalid|unsupported|unrecognized|unknown)(?: (?:parameter|argument|value|field))?(?: for)?|\bdoes not support|不支持|无效的?)\s*[:：]?\s*reasoning[._ ]effort\b/i.test(detail)
+    || /\breasoning[._ ]effort\b\s*(?:is\s+)?(?:unsupported|not supported|invalid|不支持|无效)/i.test(detail);
+}
+
+async function agentHttpError(response: Response, redactInlineImages: boolean, effort: ReasoningEffort | undefined) {
+  const { status } = response;
+  const text = await readAgentErrorBody(response);
   let message = '';
   let code = '';
+  let param = '';
   try {
     const value: unknown = JSON.parse(text);
     if (value && typeof value === 'object') {
@@ -354,17 +418,20 @@ function upstreamErrorDetail(status: number, text: string, redactInlineImages: b
       message = scalarString(error?.message) || scalarString(record.message)
         || (typeof record.error === 'string' ? record.error.trim() : '');
       code = scalarString(error?.code) || scalarString(error?.type) || scalarString(record.code);
+      param = scalarString(error?.param) || scalarString(record.param);
     }
   } catch {
     message = text;
   }
+  const effortRejected = effort !== undefined && rejectsReasoningEffort(status, param, code, message, effort);
   const safeMessage = sanitizeAgentUpstreamDetail(message, redactInlineImages);
   const safeCode = code.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100);
-  return [
+  const detail = effortRejected ? 'HTTP ' + status + '[REASONING_EFFORT_REJECTED]：模型服务拒绝了所选的推理强度。' : [
     `HTTP ${status}`,
     safeCode ? `[${safeCode}]` : '',
     safeMessage ? `：${safeMessage}` : '',
   ].filter(Boolean).join('');
+  return new AgentUpstreamHttpError(status, detail, agentRetryAfterMs(response.headers.get('retry-after')), effortRejected);
 }
 
 type AgentToolCallAccumulator = {
@@ -397,6 +464,9 @@ export type AgentExecutionProgress = {
   durationMs?: number;
   firstChunkMs?: number;
   upstreamStatus?: number;
+  chatProtocol?: ChatProtocol;
+  reasoningEffort?: ReasoningEffort | undefined;
+  effortRejected?: boolean;
 };
 
 export type AgentExecutionOptions = {
@@ -882,6 +952,7 @@ class AgentUpstreamHttpError extends Error {
     public readonly status: number,
     public readonly detail: string,
     public readonly retryAfterMs?: number,
+    public readonly effortRejected = false,
   ) {
     super(detail);
     this.name = 'AgentUpstreamHttpError';
@@ -960,7 +1031,7 @@ export function canFallbackToNextAgentProvider(error: unknown) {
 export function canRetrySingleAgentProvider(error: unknown) {
   if (isAgentUpstreamResultUnknown(error)) return false;
   if (error instanceof AgentUpstreamHttpError) {
-    return isAgentProviderRetryStatus(error.status)
+    return !error.effortRejected && isAgentProviderRetryStatus(error.status)
       && (error.retryAfterMs === undefined || error.retryAfterMs <= AGENT_MAX_RETRY_AFTER_MS);
   }
   const record = objectValue(error);
@@ -1085,12 +1156,14 @@ async function requestStreamingCompletion(
   attempt: number,
   redactInlineImages = false,
   protocol: ChatProtocol = 'chat_completions',
+  reasoningEffort?: ReasoningEffort,
 ) {
   const secrets = decryptProviderSecrets(provider.encryptedSecrets);
   const controller = linkedAbortController(options?.signal);
   const startedAt = Date.now();
   let firstResponseTimeout: ReturnType<typeof setTimeout> | undefined;
   let response: Response;
+  let failure: AgentUpstreamHttpError | undefined;
   try {
     await emitAgentProgress(options, {
       stage: 'connecting',
@@ -1139,32 +1212,23 @@ async function requestStreamingCompletion(
       }
     };
     response = await sendAndWaitForFirstResponse(chat);
-    // Some older OpenAI-compatible gateways reject stream_options entirely.
-    // A rejected 400/422 request has not generated output, so retrying once
-    // without this optional field preserves compatibility; billing then uses
-    // the configured fixed fallback if the gateway omits usage.
+    // Preserve legacy stream_options negotiation, but dropping include_usage
+    // cannot fix a rejection of the required reasoning setting.
     if (chat && (response.status === 400 || response.status === 422)) {
-      await response.body?.cancel().catch(() => undefined);
-      response = await sendAndWaitForFirstResponse(false);
+      if (reasoningEffort !== undefined) failure = await agentHttpError(response, redactInlineImages, reasoningEffort);
+      else await response.body?.cancel().catch(() => undefined);
+      if (!failure?.effortRejected) {
+        controller.signal.throwIfAborted();
+        response = await sendAndWaitForFirstResponse(false);
+        failure = undefined;
+      }
     }
+    if (!response.ok) failure ??= await agentHttpError(response, redactInlineImages, reasoningEffort);
   } finally {
     if (firstResponseTimeout !== undefined) clearTimeout(firstResponseTimeout);
   }
 
-  if (!response.ok) {
-    const errorBodyTimeout = setTimeout(() => {
-      controller.abort(Object.assign(new Error('读取上游错误响应超时'), { name: 'AbortError' }));
-    }, Math.min(10_000, env.AI_UPSTREAM_IDLE_TIMEOUT_MS));
-    let text: string;
-    try {
-      // A gateway timeout is ambiguous even if reading its error page fails.
-      text = await response.text().catch((error: unknown) => {
-        if (isAgentAmbiguousUpstreamStatus(response.status)) return '';
-        throw error;
-      });
-    } finally {
-      clearTimeout(errorBodyTimeout);
-    }
+  if (failure) {
     await emitAgentProgress(options, {
       stage: 'upstream_error',
       progress: 10,
@@ -1173,12 +1237,11 @@ async function requestStreamingCompletion(
       attempt,
       durationMs: Date.now() - startedAt,
       upstreamStatus: response.status,
+      chatProtocol: protocol,
+      reasoningEffort,
+      effortRejected: failure.effortRejected,
     });
-    throw new AgentUpstreamHttpError(
-      response.status,
-      upstreamErrorDetail(response.status, text, redactInlineImages),
-      agentRetryAfterMs(response.headers.get('retry-after')),
-    );
+    throw failure;
   }
   if (!response.body) {
     throw new AgentUpstreamUnconfirmedError('Agent channel returned an empty body');
@@ -1308,6 +1371,7 @@ async function requestAgentCompletionFromProvider(
     attempt,
     inlineImages,
     input.chatProtocol,
+    input.reasoningEffort,
   );
   const providerFailure = providerFailureMessage(result);
   if (providerFailure) {
@@ -2016,11 +2080,14 @@ export async function executeWalletAgentChat(
         const modelDetail = retriedModels.length > 0
           ? `（同渠道已重试模型 ${retriedModels.join(' → ')}）`
           : '';
-        failures.push(`${provider.name}${modelDetail}：${agentProviderFailureDetail(finalError)}`);
-        // A long Retry-After must not be shortened or bypassed through another
-        // alias on the same channel. A different channel may still be usable.
+        failures.push(finalError instanceof AgentUpstreamHttpError && finalError.effortRejected
+          ? finalError.detail
+          : `${provider.name}${modelDetail}：${agentProviderFailureDetail(finalError)}`);
+        // Never bypass Retry-After through an alias on the same channel when
+        // skipping a retry. A different channel may still be usable.
         if (finalError instanceof AgentUpstreamHttpError && finalError.retryAfterMs !== undefined
-          && finalError.retryAfterMs > AGENT_MAX_RETRY_AFTER_MS) deferredProviderChannels.add(provider.id);
+          && (finalError.retryAfterMs > AGENT_MAX_RETRY_AFTER_MS
+            || (finalError.effortRejected && finalError.retryAfterMs > 0))) deferredProviderChannels.add(provider.id);
         const hasNextProvider = requestAttempt < AGENT_MAX_MODEL_ATTEMPTS
           && providerAttempts.slice(index + 1).some(next => !deferredProviderChannels.has(next.provider.id));
         if (!hasNextProvider || !canFallbackToNextAgentProvider(finalError)) {
@@ -2031,6 +2098,12 @@ export async function executeWalletAgentChat(
               ? `Agent 渠道请求失败（已尝试 ${failures.length} 个渠道、${requestAttempt} 次请求）；末次错误：${lastFailure}`
               : `Agent 渠道请求失败：${lastFailure}`,
             502,
+            // Keep the public envelope stable. Diagnostics need the final
+            // upstream status, without copying its error body into the cause.
+            finalError instanceof AgentUpstreamHttpError ? { cause: {
+              status: finalError.status,
+              ...(finalError.effortRejected && { code: 'REASONING_EFFORT_REJECTED' }),
+            } } : undefined,
           );
         }
       }

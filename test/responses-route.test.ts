@@ -41,7 +41,7 @@ function fixture(protocol: ChatProtocol, reply: (index: number) => Response) {
     id: 'canonical', canonicalModelKey: input.model, displayName: 'fixture', modality: 'chat', billingType: 'request',
     status: 'PUBLISHED', enabled: true, visible: true, routingMode: 'MANAGED', defaultRouteId: 'primary', routes,
     capabilities: { chatProtocol: protocol === 'responses' ? 'chat_completions' : 'responses',
-      supportedReasoningEfforts: ['none', 'high', 'ultra'], defaultReasoningEffort: 'high' },
+      supportedReasoningEfforts: ['none', 'high', 'max', 'ultra'], defaultReasoningEffort: 'high' },
   };
   let request: Record<string, unknown> | null = null;
   const ledger: string[] = [];
@@ -126,6 +126,84 @@ describe('wallet chat over configured provider protocols', () => {
     expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
     expect(fx.settle).toHaveBeenCalledTimes(1);
     expect(fx.getRequest()).toMatchObject({ status: 'SUCCEEDED', routeId: 'backup', logicalModel: input.model });
+  });
+
+  it('stops after both routes reject the requested value, even when max is in the allowed list', async () => {
+    const fx = fixture('chat_completions', () => Response.json({ error: {
+      type: 'invalid_request_error',
+      message: "Invalid value: 'ultra'. Supported values are: 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', and 'max'.",
+    } }, { status: 400 }));
+    await expect(executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort: 'ultra' })).rejects.toMatchObject({
+      code: 'provider_request_failed', message: expect.stringContaining('HTTP 400[REASONING_EFFORT_REJECTED]'),
+    });
+    expect(fx.calls).toMatchObject([
+      { url: 'https://1.1.1.1/primary/v1/chat/completions', body: { reasoning_effort: 'ultra' } },
+      { url: 'https://1.1.1.1/backup/v1/responses', body: { reasoning: { effort: 'ultra' } } },
+    ]);
+    expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
+    expect(fx.settle).not.toHaveBeenCalled();
+  });
+
+  it.each(['max', 'ultra'] as const)('passes %s unchanged to a route accepting it', async reasoningEffort => {
+    const fx = fixture('chat_completions', chat);
+    await executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort });
+    expect(fx.calls).toHaveLength(1);
+    expect(fx.calls[0]!.body.reasoning_effort).toBe(reasoningEffort);
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+  });
+
+  it.each([
+    ['ultra', "Unsupported value: 'ultra' is not supported with this model. Supported values are: 'low', 'medium', 'high', and 'xhigh'."],
+    ['high', "Invalid value: 'high'. Supported values are: 'low' and 'medium'."],
+  ] as const)('recognizes a rejected %s by its allowed values when the gateway omitted param', async (reasoningEffort, message) => {
+    const fx = fixture('chat_completions', n => n === 1
+      ? Response.json({ error: { type: 'invalid_request_error', message } }, { status: 400 })
+      : stream(delta, completed));
+    const progress = vi.fn();
+    await executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort }, { onProgress: progress });
+    expect(fx.calls).toMatchObject([
+      { url: 'https://1.1.1.1/primary/v1/chat/completions', body: { reasoning_effort: reasoningEffort } },
+      { url: 'https://1.1.1.1/backup/v1/responses', body: { reasoning: { effort: reasoningEffort } } },
+    ]);
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({ upstreamStatus: 400, effortRejected: true }));
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+    expect(fx.settle).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { message: "Invalid tool schema for 'ultra'. Supported values are: 'high' and 'xhigh'." },
+    { message: "Invalid value: 'other'. Supported values are: 'high', 'xhigh', 'ultra'." },
+    { message: "Unsupported value: 'ultra'. Supported values are: 'draft' and 'standard'." },
+    { message: "Unsupported value: 'ultra'. Supported values are: 'high' and 'xhigh'.", param: 'tools[0].name' },
+    { message: "Invalid value: 'ultra'. Supported values are: 'high', 'xhigh', 'ultra'." },
+  ])('does not attribute a mere mention of the chosen value to reasoning', async error => {
+    const fx = fixture('chat_completions', n => n === 1
+      ? Response.json({ error: { type: 'invalid_request_error', ...error } }, { status: 400 })
+      : chat());
+    await executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort: 'ultra' });
+    expect(fx.calls).toHaveLength(2);
+    expect(fx.calls[1]!.url).toBe(fx.calls[0]!.url);
+    expect(fx.calls[1]!.body).not.toHaveProperty('stream_options');
+    expect(fx.calls[1]!.body.reasoning_effort).toBe('ultra');
+  });
+
+  it('retains the exact reasoning setting and tool history across a Responses refusal and Chat fallback', async () => {
+    const fx = fixture('responses', n => n === 1
+      ? Response.json({ error: { param: 'reasoning.effort', code: 'unsupported_value', message: 'private detail' } }, { status: 502 })
+      : chat());
+    const progress = vi.fn();
+    await executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort: 'ultra' }, { onProgress: progress });
+    expect(fx.calls).toMatchObject([
+      { url: 'https://1.1.1.1/primary/v1/responses', body: { reasoning: { effort: 'ultra' } } },
+      { url: 'https://1.1.1.1/backup/v1/chat/completions', body: { reasoning_effort: 'ultra', messages: input.messages, tools: input.tools } },
+    ]);
+    expect(progress).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'upstream_error', upstreamStatus: 502, chatProtocol: 'responses', reasoningEffort: 'ultra', effortRejected: true,
+    }));
+    expect(JSON.stringify(progress.mock.calls)).not.toContain('private detail');
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+    expect(fx.settle).toHaveBeenCalledTimes(1);
+    expect(fx.getRequest()).toMatchObject({ routeId: 'backup', logicalModel: input.model });
   });
 
   it.each([
