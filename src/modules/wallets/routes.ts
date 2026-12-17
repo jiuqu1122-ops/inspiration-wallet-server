@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from 'fastify';
 import { z } from 'zod';
 import { redeemCredits, RedemptionError } from './redemption.js';
 import { serializeCredit } from './credit-amount.js';
+import { getTurnUsage } from './turn-usage.js';
 
 const transactionsQuerySchema = z.object({
   cursor: z.string().min(1).max(64).optional(),
@@ -9,6 +10,7 @@ const transactionsQuerySchema = z.object({
 });
 
 const usageQuerySchema = z.object({
+  groupBy: z.literal('turn').optional(),
   cursor: z.string().min(1).max(64).optional(),
   limit: z.coerce.number().int().min(1).max(50).default(50),
 });
@@ -101,6 +103,9 @@ export const walletRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const { cursor, limit } = parsed.data;
+      if (parsed.data.groupBy === 'turn') {
+        return getTurnUsage(app.prisma, request.user.sub, limit, cursor);
+      }
       const entries = await app.prisma.walletLedger.findMany({
         where: {
           userId: request.user.sub,

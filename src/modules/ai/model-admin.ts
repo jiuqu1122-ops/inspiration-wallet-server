@@ -128,7 +128,7 @@ export async function listAdminAiModels(
   const models = await prisma.aiModel.findMany({
     where: {
       ...(filters.modality ? { modality: filters.modality } : {}),
-      ...(filters.status ? { status: filters.status } : {}),
+      status: filters.status ?? { not: 'ARCHIVED' },
     },
     include: {
       routes: { include: { channel: { select: { id: true, name: true, kind: true, status: true } } }, orderBy: [{ priority: 'asc' }, { id: 'asc' }] },
@@ -184,6 +184,56 @@ export async function getAdminAiModel(prisma: PrismaClient, canonicalModelKey: s
       _count: { select: { routes: true, priceVersions: true, requests: true, billingSettlements: true, usageBindings: true } },
     },
   });
+}
+
+// A model with billing history must keep its identity. Keep routes and aliases
+// attached so provider sync cannot rediscover it as a new model.
+export async function setAdminAiModelArchive(
+  prisma: PrismaClient,
+  canonicalModelKey: string,
+  action: 'archive' | 'restore',
+  expectedUpdatedAt: string,
+  context: AdminMutationContext,
+) {
+  return prisma.$transaction(async (transaction) => {
+    const model = await transaction.aiModel.findUnique({
+      where: { canonicalModelKey },
+      select: {
+        id: true, status: true, enabled: true, visible: true, updatedAt: true,
+        _count: { select: { usageBindings: true, priceVersions: true } },
+      },
+    });
+    if (!model) throw new AiModelAdminError('NOT_FOUND', 'Canonical model was not found', 404);
+    if (asIso(model.updatedAt) !== asIso(expectedUpdatedAt)) {
+      throw new AiModelAdminError('CONFLICT', 'Model configuration was modified by another administrator', 409);
+    }
+    const archive = action === 'archive';
+    if (archive && model.status === 'ARCHIVED') {
+      throw new AiModelAdminError('CONFLICT', 'Model is already archived', 409);
+    }
+    if (!archive && model.status !== 'ARCHIVED') {
+      throw new AiModelAdminError('CONFLICT', 'Model is not archived', 409);
+    }
+    if (archive && model._count.usageBindings > 0) {
+      throw new AiModelAdminError('INVALID_REQUEST', 'Move internal usage bindings before archiving this model', 400);
+    }
+    // Restoring a row never publishes it or turns on paid calls.
+    const status = archive ? 'ARCHIVED' : model._count.priceVersions > 0 ? 'RETIRED' : 'DRAFT';
+    const after = { status, enabled: false, visible: false };
+    const updated = await transaction.aiModel.updateMany({
+      where: { id: model.id, updatedAt: model.updatedAt, status: model.status },
+      data: after,
+    });
+    if (updated.count !== 1) {
+      throw new AiModelAdminError('CONFLICT', 'Model configuration was modified by another administrator', 409);
+    }
+    await recordAdminOperation(transaction, AdminOperationType.MODEL_VISIBILITY_CHANGED, context, {
+      schemaVersion: 1, action, modelId: model.id, modelKey: canonicalModelKey,
+      before: { status: model.status, enabled: model.enabled, visible: model.visible },
+      after,
+    });
+    return { modelKey: canonicalModelKey, ...after };
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 }
 
 export async function deleteAdminAiModel(
@@ -258,6 +308,9 @@ export async function updateAdminAiModel(
   return prisma.$transaction(async (transaction) => {
     const current = await transaction.aiModel.findUnique({ where: { canonicalModelKey } });
     if (!current) throw new AiModelAdminError('NOT_FOUND', 'Canonical model was not found', 404);
+    if (current.status === 'ARCHIVED') {
+      throw new AiModelAdminError('CONFLICT', 'Restore the archived model before editing it', 409);
+    }
     if (input.expectedUpdatedAt && asIso(current.updatedAt) !== asIso(input.expectedUpdatedAt)) {
       throw new AiModelAdminError('CONFLICT', 'Model configuration was modified by another administrator', 409);
     }

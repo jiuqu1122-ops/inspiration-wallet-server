@@ -31,6 +31,7 @@ import { serveImageResultWithFallback } from './image-result-fallback.js';
 import { agentToolChoiceSchema, createAiTaskSchema } from './task-schema.js';
 import { ensureAiCatalogSeeded } from './catalog-seed.js';
 import { getPublicAiCatalog, ModelCatalogError } from './model-catalog.js';
+import { getPublicPriceList } from './public-price-list.js';
 import { UsageModelBindingError } from './usage-model-binding.js';
 import { AGENT_USAGE_CONTEXTS } from './usage-context.js';
 import {
@@ -241,6 +242,22 @@ export const aiRoutes: FastifyPluginAsync = async (app) => {
         await ensureAiCatalogSeeded(app.prisma);
         const catalog = await getPublicAiCatalog(app.prisma);
         return { ...catalog, canvasLayers: await getLayerCatalog(app.prisma) };
+      } catch (error) {
+        return knownError(reply, error);
+      }
+    },
+  );
+  app.get(
+    '/price-list',
+    {
+      preHandler: app.authenticateAccessToken,
+      config: { rateLimit: { max: 30, timeWindow: '1 minute' } },
+    },
+    async (_request, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      try {
+        await ensureAiCatalogSeeded(app.prisma);
+        return await getPublicPriceList(app.prisma);
       } catch (error) {
         return knownError(reply, error);
       }

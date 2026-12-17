@@ -149,7 +149,7 @@ export async function listAdminUsageModelBindings(prisma: PrismaClient) {
       include: { canonicalModel: { include: includeUsageRoutes } },
     }),
     prisma.aiModel.findMany({
-      where: { modality: 'chat' },
+      where: { modality: 'chat', status: { not: 'ARCHIVED' } },
       include: includeUsageRoutes,
       orderBy: [{ sortOrder: 'asc' }, { canonicalModelKey: 'asc' }],
     }),

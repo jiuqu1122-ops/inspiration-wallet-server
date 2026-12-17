@@ -15,6 +15,7 @@ import {
   mapDiscoveryToCanonical,
   publishAdminPendingPrice,
   remapAdminAiRoute,
+  setAdminAiModelArchive,
   setAdminPendingPrice,
   unmapAdminAiRoute,
   updateAdminAiModel,
@@ -103,6 +104,7 @@ const modelParamsSchema = z.object({ modelKey: modelKeySchema }).strict();
 const deleteModelSchema = z.object({
   expectedUpdatedAt: z.string().datetime({ offset: true }).optional(),
 }).strict();
+const archiveModelSchema = deleteModelSchema.required();
 const routeParamsSchema = z.object({ routeId: idSchema }).strict();
 const providerParamsSchema = z.object({ providerId: idSchema }).strict();
 const discoveryParamsSchema = z.object({ discoveryId: idSchema }).strict();
@@ -490,6 +492,17 @@ export const aiModelAdminRoutes: FastifyPluginAsync = async (app) => {
       mutationContext(request),
     ));
   });
+
+  for (const action of ['archive', 'restore'] as const) {
+    app.post(`/:modelKey/${action}`, async (request, reply) => {
+      const params = modelParamsSchema.safeParse(request.params);
+      const body = archiveModelSchema.safeParse(request.body);
+      if (!params.success || !body.success) return invalid(reply, 'Model archive request is invalid');
+      return adminOperation(reply, () => setAdminAiModelArchive(
+        app.prisma, params.data.modelKey, action, body.data.expectedUpdatedAt, mutationContext(request),
+      ));
+    });
+  }
 
   app.delete('/:modelKey', async (request, reply) => {
     const params = modelParamsSchema.safeParse(request.params);
