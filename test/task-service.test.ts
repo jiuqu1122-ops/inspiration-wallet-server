@@ -12,6 +12,13 @@ import {
   serializeAiTask,
 } from '../src/modules/ai/task-service.js';
 import { publicVideoTask } from '../src/modules/ai/video-task-service.js';
+import { ChatReferenceMissingError } from '../src/modules/ai/reference-upload-service.js';
+
+it('issues a recoverable reference code only for the internal chat admission error', () => {
+  const error = new ChatReferenceMissingError();
+  expect(sanitizeTaskError(error)).toEqual({ code: 'CHAT_REFERENCE_MISSING', message: error.message });
+  expect(sanitizeTaskError(Object.assign(new Error(error.message), { code: error.code })).code).toBe('TASK_FAILED');
+});
 
 const makeTask = (overrides: Partial<AiTask> = {}): AiTask => ({
   id: 'task-1',

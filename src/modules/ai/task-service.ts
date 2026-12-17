@@ -4,6 +4,7 @@ import { CloudAiError, releaseCreditsInTransaction, sanitizeAgentUpstreamDetail 
 import { appendTaskEventsInTransaction } from './task-events.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
 import type { CreateAiTaskInput } from './task-schema.js';
+import { ChatReferenceMissingError } from './reference-upload-service.js';
 import { storageService } from '../storage/service.js';
 
 export type PublicTaskError = {
@@ -309,6 +310,9 @@ export async function completeAiTask(
 }
 
 export function sanitizeTaskError(error: unknown): PublicTaskError {
+  if (error instanceof ChatReferenceMissingError) {
+    return { code: 'CHAT_REFERENCE_MISSING', message: error.message };
+  }
   const record = error && typeof error === 'object' ? error as Record<string, unknown> : null;
   const rawCode = typeof record?.code === 'string' ? record.code : '';
   const rawMessage = error instanceof Error

@@ -26,6 +26,7 @@ const storageMocks = vi.hoisted(() => ({
 vi.mock('../src/modules/storage/service.js', () => ({ storageService: storageMocks }));
 
 import {
+  ChatReferenceMissingError,
   ReferenceUploadError,
   getReferenceImageContent,
   issueReferenceUploadTicket,
@@ -227,6 +228,50 @@ describe('reference image direct upload ownership', () => {
       code: 'reference_image_invalid',
     });
     expect(storageMocks.getDownloadUrl).not.toHaveBeenCalled();
+  });
+
+  const chatReference = 'reference-images/12d2e7bb-6e3f-4ba0-bdb0-b82023a67e23.png';
+  const image = { type: 'image_url', image_url: { url: chatReference } };
+  const chatResolver = (prisma: ReturnType<typeof fakePrisma>) =>
+    createAgentChatReferenceImageResolver(prisma as never, 'user-1', [{ role: 'user', content: [image, image] }]);
+
+  it('rechecks a transiently missing chat reference once per key, before the model runs', async () => {
+    vi.useFakeTimers();
+    const prisma = fakePrisma();
+    storageMocks.headObject.mockResolvedValueOnce(null);
+    const result = chatResolver(prisma)();
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toMatchObject([{ content: [image, image].map(() => ({
+      image_url: { url: expect.stringContaining('/reference-images/content/') },
+    })) }]);
+    expect(prisma.referenceUpload.findFirst).toHaveBeenCalledTimes(2);
+    expect(storageMocks.headObject).toHaveBeenCalledTimes(2);
+    expect(prisma.referenceUpload.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a definitive pre-dispatch error only after all chat object probes miss', async () => {
+    vi.useFakeTimers();
+    const prisma = fakePrisma();
+    storageMocks.headObject.mockResolvedValueOnce(null).mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+    const result = chatResolver(prisma)().catch(error => error);
+    await vi.runAllTimersAsync();
+    expect(await result).toBeInstanceOf(ChatReferenceMissingError);
+    expect(storageMocks.headObject).toHaveBeenCalledTimes(3);
+    expect(prisma.referenceUpload.update).not.toHaveBeenCalled();
+  });
+
+  it('stops on ownership loss between probes and never retries a bad object', async () => {
+    vi.useFakeTimers();
+    const prisma = fakePrisma();
+    storageMocks.headObject.mockResolvedValueOnce(null);
+    const result = chatResolver(prisma)().catch(error => error);
+    prisma.referenceUpload.findFirst.mockResolvedValueOnce(null);
+    await vi.runAllTimersAsync();
+    expect(await result).toMatchObject({ code: 'invalid_reference_image' });
+    expect(storageMocks.headObject).toHaveBeenCalledTimes(1);
+    storageMocks.headObject.mockResolvedValueOnce({ objectKey: chatReference, contentLength: 5, contentType: 'image/png', metadata: {}, headers: {} });
+    await expect(chatResolver(prisma)()).rejects.toMatchObject({ code: 'reference_image_invalid' });
+    expect(storageMocks.headObject).toHaveBeenCalledTimes(2);
   });
 
   it('rewrites owned chat image keys to the API proxy without exposing storage URLs', async () => {

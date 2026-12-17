@@ -276,6 +276,28 @@ function ownReferenceObjectKey(value: string) {
 
 const MAX_AGENT_INLINE_REFERENCE_BYTES = 12 * 1024 * 1024;
 
+// This failure is specific to chat input admission, before any model dispatch.
+// Never infer permission to retry a model from upstream error text.
+export class ChatReferenceMissingError extends ReferenceUploadError {
+  constructor() {
+    super('云端暂时找不到本次对话的参考图，本轮尚未发送给模型。', 'chat_reference_missing', 422);
+  }
+}
+
+async function authorizeChatReference(prisma: PrismaClient, userId: string, key: string) {
+  // Recheck the same object, including ownership and expiry on each probe. Do
+  // not retry authorization, format, size or transport errors as missing images.
+  for (const delay of [0, 200, 800]) {
+    if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+    try {
+      return await authorizeReferenceObject(prisma, userId, key);
+    } catch (error) {
+      if (!(error instanceof ReferenceUploadError) || error.code !== 'reference_image_not_uploaded') throw error;
+    }
+  }
+  throw new ChatReferenceMissingError();
+}
+
 /** Reuse ownership validation across Chat route attempts and image transports. */
 export function createAgentChatReferenceImageResolver(
   prisma: PrismaClient,
@@ -286,7 +308,7 @@ export function createAgentChatReferenceImageResolver(
   const authorize = (key: string) => {
     let pending = authorizations.get(key);
     if (!pending) {
-      pending = authorizeReferenceObject(prisma, userId, key);
+      pending = authorizeChatReference(prisma, userId, key);
       authorizations.set(key, pending);
     }
     return pending;
