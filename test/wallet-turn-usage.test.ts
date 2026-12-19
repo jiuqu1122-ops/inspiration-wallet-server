@@ -9,6 +9,7 @@ describe('wallet usage grouped by desktop turn', () => {
   const app = Fastify();
   const url = '/v1/wallet/usage?groupBy=turn';
   const tokens = { inputTokens: '10', normalInputTokens: '7', cachedInputTokens: '3', cacheWriteTokens: '2', outputTokens: '1' };
+  let returnedRows = 0;
 
   beforeAll(async () => {
     await db.exec(`
@@ -62,10 +63,36 @@ describe('wallet usage grouped by desktop turn', () => {
     await add('zero', root + '.dsh-r91', 61, { amount: '0' });
     await add('reserve', root + '.dsh-r92', 60, { type: 'RESERVE' });
 
+    // A different account uses the same root. Its first and last calls straddle
+    // a 1,100-call turn plus several lookalikes that must stay separate.
+    const owner = 'large';
+    await add('old', root, 1, { owner, amount: '0.000001' });
+    await add('similar', root + 'a.dsh-r1', 2, { owner });
+    await add('malformed', root + '.dsh-r1-copy', 3, { owner });
+    await add('non-llm', root + '.dsh-r3', 4, { owner, capability: 'IMAGE' });
+    await db.exec(`
+      INSERT INTO "WalletLedger" VALUES
+        ('wrong-owner', 'user-2', 'request-old', 'CHARGE', 99, 1, NULL, '2026-12-01 00:00:05Z');
+      INSERT INTO "AiRequest"
+      SELECT 'r-' || i, 'large', 'dsh-turn-long-test.dsh-r' || i, 'LLM', NULL
+      FROM generate_series(1, 1100) i;
+      INSERT INTO "WalletLedger"
+      SELECT 'long-' || i, 'large', 'r-' || i, 'CHARGE', 0.000001, 75, NULL,
+             timestamptz '2026-12-01 00:00:05Z' + i * interval '1 millisecond'
+      FROM generate_series(1, 1100) i;
+    `);
+    await add('new', root + '.dsh-r2', 7, { owner, amount: '-0.100002' });
+
     app.decorate('prisma', {
-      $queryRaw: (query: Prisma.Sql) => db.query(query.text, query.values).then(result => result.rows),
+      $queryRaw: async (query: Prisma.Sql) => {
+        const { rows } = await db.query(query.text, query.values);
+        returnedRows += rows.length;
+        return rows;
+      },
     } as unknown as PrismaClient);
-    app.decorate('authenticateAccessToken', async request => { request.user = { sub: 'user-1' } as typeof request.user; });
+    app.decorate('authenticateAccessToken', async request => {
+      request.user = { sub: request.headers['x-test-user'] } as typeof request.user;
+    });
     await app.register(walletRoutes, { prefix: '/v1/wallet' });
   }, 30_000);
 
@@ -74,8 +101,12 @@ describe('wallet usage grouped by desktop turn', () => {
     await db.close();
   });
 
-  async function page(limit: number, cursor?: string) {
-    const result = await app.inject({ method: 'GET', url: url + '&limit=' + limit + (cursor ? '&cursor=' + cursor : '') });
+  async function page(limit: number, cursor?: string, userId = 'user-1') {
+    returnedRows = 0;
+    const result = await app.inject({
+      method: 'GET', url: url + '&limit=' + limit + (cursor ? '&cursor=' + cursor : ''),
+      headers: { 'x-test-user': userId },
+    });
     expect(result.statusCode, result.body).toBe(200);
     return result.json();
   }
@@ -97,6 +128,7 @@ describe('wallet usage grouped by desktop turn', () => {
 
   it('paginates by latest charge including timestamp ties and supports historical usage formats', async () => {
     const second = await page(2, 'turn-56');
+    expect(returnedRows).toBe(3);
     expect(second.nextCursor).toBe('image');
     expect(second.items[0]).toMatchObject({
       id: 'other-2', amount: '9876543210.123457',
@@ -119,5 +151,26 @@ describe('wallet usage grouped by desktop turn', () => {
     for (const cursor of ['foreign', 'zero', 'reserve']) {
       expect(await page(50, cursor)).toEqual({ items: [], nextCursor: null });
     }
+  });
+
+  it('finds distant calls without fetching the next turn’s 1,100 rows', async () => {
+    const first = await page(1, undefined, 'large');
+    expect(returnedRows).toBe(2);
+    expect(first.nextCursor).toBe('new');
+    expect(first.items).toMatchObject([{
+      id: 'new', amount: '-0.100001', balanceAfter: '93.000000',
+      turn: { count: 2, calls: [{ id: 'new' }, { id: 'old' }], usage: { input: '14', output: '2' } },
+    }]);
+  });
+
+  it('looks beyond the recent window when two visible turns fill it without a third head', async () => {
+    const first = await page(2, undefined, 'large');
+    expect(returnedRows).toBe(1102);
+    expect(first.nextCursor).toBe('long-1100');
+    expect(first.items[1]).toMatchObject({ id: 'long-1100', amount: '0.001100', turn: { count: 1100 } });
+    expect(first.items[1].turn.calls.at(-1).id).toBe('long-1');
+    const last = await page(3, first.nextCursor, 'large');
+    expect(last.items.map((item: { id: string }) => item.id)).toEqual(['non-llm', 'malformed', 'similar']);
+    expect(last.nextCursor).toBeNull();
   });
 });
