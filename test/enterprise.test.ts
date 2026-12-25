@@ -278,4 +278,70 @@ describe.sequential('company-created accounts', () => {
     expect((await api('child', undefined, '/account')).statusCode).toBe(401);
     expect((await api('public', { license, machineId: credentials.machineId }, '/auth/email/sync')).statusCode).toBe(403);
   });
+
+  it('scopes admin statement access to the selected owner or child and checks cursors', async () => {
+    const childPanel = '/admin/users/' + userId + '/enterprise';
+    const query = '/ledger?memberId=' + memberId;
+    const child = await api('admin', undefined, childPanel);
+    expect(child.json()).toMatchObject({ company: null, accounts: [
+      { id: memberId, userId, ownerId: 'second', username: 'studio.01', revoked: false, reservedCredits: '1.000000' },
+    ] });
+    expect((await api('second', undefined, ownerPanel + query)).statusCode).toBe(401);
+    expect((await api('admin', undefined, admin + query)).statusCode).toBe(403);
+    const lines = await api('admin', undefined, ownerPanel + query);
+    expect(lines.json()).toEqual((await api('admin', undefined, childPanel + query)).json());
+    expect(lines.body + child.body).not.toMatch(/private prompt|password|scrypt|demo pass/);
+    expect(lines.json().items).toContainEqual(expect.objectContaining({
+      requestId: expect.any(String), amount: '-1.000000', type: 'RESERVE', model: 'test-chat',
+    }));
+    const foreign = await prisma.enterpriseLedger.findFirstOrThrow({ where: { memberId: { not: memberId } } });
+    expect((await api('admin', undefined, childPanel + query + '&cursor=' + foreign.id)).statusCode).toBe(400);
+    const old = new Date('2020-01-01T00:00:00Z');
+    await prisma.enterpriseLedger.createMany({ data: Array.from({ length: 50 }, () => ({
+      memberId, type: 'ADJUSTMENT' as const, amount: 0, balanceAfter: 0, createdAt: old,
+    })) });
+    const first = (await api('admin', undefined, childPanel + query)).json();
+    const second = (await api('admin', undefined, childPanel + query + '&cursor=' + first.nextCursor)).json();
+    expect(first.items).toHaveLength(50);
+    expect(second.nextCursor).toBeNull();
+    expect(new Set([...first.items, ...second.items].map(line => line.id)).size).toBe(52);
+  });
+
+  it('rolls back a blocked revocation, reclaims unused credits once and preserves history', async () => {
+    await prisma.user.update({ where: { id: userId }, data: { status: 'ACTIVE' } });
+    const revoke = { action: 'revoke' };
+    expect((await api('second', revoke, ownerPanel)).statusCode).toBe(401);
+    expect((await api('admin', revoke, ownerPanel)).statusCode).toBe(409);
+    expect((await api('second')).json().members[0].reservedCredits).toBe('1.000000');
+    expect(await balance('second')).toBe('12');
+    const job = await prisma.aiRequest.findFirstOrThrow({ where: { billingMemberId: memberId } });
+    await settleCredits(prisma, userId, job.id, { chargedCredits: '1' });
+    await api('admin', { action: 'limit', seatLimit: 3 }, ownerPanel);
+    await api('admin', { action: 'add', email }, ownerPanel);
+    await api('second', { action: 'invite', email: 'stranger@example.test' });
+    const invited = await prisma.enterpriseMember.findFirstOrThrow({ where: { enterprise: { ownerId: 'second' }, userId: 'member' } });
+    expect((await api('second', transfer(invited.id, '0.000001'))).statusCode).toBe(200);
+    await api('member', { action: 'select', memberId: invited.id });
+    for (let i = 0; i < 2; i++) expect((await api('admin', revoke, ownerPanel)).json()).toEqual({ company: null });
+    expect(await balance('second')).toBe('14');
+    expect(await balance('member')).toBe('14');
+    expect(await balance(userId)).toBe('0');
+    expect(await prisma.license.count({ where: { billingMemberId: { in: [invited.id, memberId] } } })).toBe(0);
+    expect((await api('second')).statusCode).toBe(403);
+    expect((await api('second', undefined, '/account')).json().enterprise.owner).toBeNull();
+    expect((await api('member', { action: 'select', memberId: invited.id })).statusCode).toBe(403);
+    expect((await api('second', transfer(memberId, '1'))).statusCode).toBe(403);
+    expect((await api('second', { action: 'invite', email })).statusCode).toBe(403);
+    expect((await api('second', { action: 'ledger', memberId })).statusCode).toBe(403);
+    expect((await login()).statusCode).toBe(401);
+    const archived = (await api('admin', undefined, ownerPanel)).json();
+    expect(archived.company).toBeNull();
+    expect(archived.archivedCompany.members).toHaveLength(2);
+    const ledger = (await api('admin', undefined, ownerPanel + '/ledger?memberId=' + memberId)).json();
+    expect(ledger.items).toContainEqual(expect.objectContaining({ amount: '-2.000000', balanceAfter: '0.000000' }));
+    const reopened = await api('admin', { action: 'open', name: '新二组', seatLimit: 2 }, ownerPanel);
+    expect(reopened.json().company).toMatchObject({ name: '新二组', seatLimit: 2 });
+    expect(reopened.json().company.members).toHaveLength(2);
+    expect((await login()).json().account.enterprise.memberships[0].availableCredits).toBe('0.000000');
+  });
 });

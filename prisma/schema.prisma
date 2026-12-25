@@ -313,6 +313,7 @@ model Enterprise {
   id        String @id @default(cuid())
   ownerId   String @unique
   seatLimit Int
+  revokedAt DateTime?
   name      String
   createdAt DateTime @default(now())
   owner     User @relation(fields: [ownerId], references: [id], onDelete: Restrict)

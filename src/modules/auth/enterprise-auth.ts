@@ -19,6 +19,11 @@ export async function loginEnterpriseAccount(app: FastifyInstance, input: {
   const machineId = input.machineId.toLowerCase();
   const machineIdHash = hashLicenseMachineId(machineId);
   return app.prisma.$transaction(async tx => {
+    // Serialize issuing a new device license with revocation of the company.
+    const [active] = await tx.$queryRaw<{ id: string }[]>`
+      SELECT e.id FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
+      WHERE m.id = ${login.memberId} AND e."revokedAt" IS NULL FOR SHARE OF e`;
+    if (!active) throw invalidCredentials();
     const member = await tx.enterpriseMember.findFirst({
       where: {
         id: login.memberId, joinedAt: { not: null }, enterprise: { owner: { status: 'ACTIVE' } },
