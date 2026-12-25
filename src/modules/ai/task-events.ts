@@ -156,7 +156,16 @@ export async function readTaskStreamPage(prisma: PrismaClient, userId: string, t
   if (!first) return null;
   const events: TaskEventEnvelope[] = [];
   for (const row of rows) {
-    if (row.sequence !== null) events.push(taskEventEnvelope({ taskId, ...row }));
+    if (row.sequence === null) continue;
+    const event = taskEventEnvelope({ taskId, ...row });
+    // After a top-up an old payment pause is historical progress. Preserve
+    // its durable sequence without prematurely ending replay before completion.
+    if (event.type === 'task.failed' && (row.status !== 'FAILED' || row.sequence < row.lastEventSequence)
+      && (event.payload as { error?: { code?: string } } | null)?.error?.code === 'INSUFFICIENT_CREDITS_PENDING') {
+      event.type = 'task.status';
+      event.payload = { stage: 'settling' };
+    }
+    events.push(event);
   }
   return { status: first.status, lastEventSequence: first.lastEventSequence, events };
 }

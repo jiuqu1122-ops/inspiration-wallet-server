@@ -1,3 +1,4 @@
+import { billingAccount, selectedMember } from '../enterprise/billing.js';
 import { Prisma, type AiRequest, type PrismaClient } from '@prisma/client';
 import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl } from '../providers/url.js';
@@ -44,9 +45,10 @@ async function storeAndSettleMusic(prisma: PrismaClient, request: AiRequest, rec
       if (existing?.status === 'SUCCEEDED') return existing.result;
       throw new CloudAiError('music_settlement_pending', 'Music settlement requires confirmation', 503);
     }
-    await tx.wallet.update({ where: { userId: request.userId }, data: { reservedCredits: { decrement: credits } } });
-    const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId: request.userId } });
-    await tx.walletLedger.create({ data: { userId: request.userId, requestId: request.id, type: 'CHARGE', amount: credits.negated(), balanceAfter: wallet.availableCredits, description: 'Music request charge' } });
+    const billing = billingAccount(tx, request.userId, request.billingMemberId);
+    await billing.change({ reservedCredits: { decrement: credits }, ...(request.billingMemberId ? { lifetimeConsumed: { increment: credits } } : {}) });
+    const wallet = await billing.balance();
+    await billing.record({ data: { userId: request.userId, requestId: request.id, type: 'CHARGE', amount: credits.negated(), balanceAfter: wallet.availableCredits, description: 'Music request charge' } });
     await tx.aiBillingSettlement.create({ data: { requestId: request.id, canonicalModelId: snapshot.canonicalModelId, routeId: snapshot.routeId, priceVersionId: snapshot.priceVersionId, breakdown: toInputJson(charge), chargedCredits: credits } });
     return result;
   });
@@ -87,15 +89,17 @@ export async function executeWalletMusicGeneration(prisma: PrismaClient, input: 
   const reservation = await prisma.$transaction(async tx => {
     const existing = await tx.aiRequest.findUnique({ where: { userId_clientRequestId: { userId: input.userId, clientRequestId: input.clientRequestId } } });
     if (existing) throw new CloudAiError('duplicate_request', 'Music request already submitted; automatic resubmission is disabled', 409);
-    const updated = await tx.wallet.updateMany({ where: { userId: input.userId, availableCredits: { gte: credits } }, data: { availableCredits: { decrement: credits }, reservedCredits: { increment: credits } } });
+    const billingMemberId = selectedMember(input.userId);
+    const billing = billingAccount(tx, input.userId, billingMemberId);
+    const updated = await billing.debit(credits, { availableCredits: { decrement: credits }, reservedCredits: { increment: credits } }, true);
     if (updated.count !== 1) throw new CloudAiError('insufficient_credits', 'Insufficient wallet balance', 402);
     const request = await tx.aiRequest.create({ data: {
-      userId: input.userId, clientRequestId: input.clientRequestId, capability: 'AUDIO', logicalModel: resolved.model.canonicalModelKey,
+      userId: input.userId, clientRequestId: input.clientRequestId, billingMemberId, capability: 'AUDIO', logicalModel: resolved.model.canonicalModelKey,
       canonicalModelId: resolved.model.id, routeId: route.id, priceVersionId: snapshot.priceVersionId,
       pricingSnapshot: toInputJson(snapshot), estimatedCredits: credits, status: 'PROCESSING',
     } });
-    const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
-    await tx.walletLedger.create({ data: { userId: input.userId, requestId: request.id, type: 'RESERVE', amount: credits.negated(), balanceAfter: wallet.availableCredits, description: 'Music request reservation' } });
+    const wallet = await billing.balance();
+    await billing.record({ data: { userId: input.userId, requestId: request.id, type: 'RESERVE', amount: credits.negated(), balanceAfter: wallet.availableCredits, description: 'Music request reservation' } });
     return request;
   });
   let audio: Awaited<ReturnType<typeof submitMusic>>;
@@ -108,9 +112,10 @@ export async function executeWalletMusicGeneration(prisma: PrismaClient, input: 
     await prisma.$transaction(async tx => {
       const claimed = await tx.aiRequest.updateMany({ where: { id: reservation.id, status: 'PROCESSING' }, data: { status: 'FAILED', completedAt: new Date(), result: Prisma.DbNull } });
       if (claimed.count !== 1) return;
-      await tx.wallet.update({ where: { userId: input.userId }, data: { availableCredits: { increment: credits }, reservedCredits: { decrement: credits } } });
-      const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
-      await tx.walletLedger.create({ data: { userId: input.userId, requestId: reservation.id, type: 'RELEASE', amount: credits, balanceAfter: wallet.availableCredits, description: 'Music request rejected' } });
+      const billing = billingAccount(tx, input.userId, reservation.billingMemberId);
+      await billing.change({ availableCredits: { increment: credits }, reservedCredits: { decrement: credits } });
+      const wallet = await billing.balance();
+      await billing.record({ data: { userId: input.userId, requestId: reservation.id, type: 'RELEASE', amount: credits, balanceAfter: wallet.availableCredits, description: 'Music request rejected' } });
     });
     throw new CloudAiError('music_provider_rejected', 'Music provider rejected the request', 502);
   }

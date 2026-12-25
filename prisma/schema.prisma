@@ -173,6 +173,8 @@ model User {
   sentReferralRewards  ReferralRewardEvent[]    @relation("ReferralRewardInviter")
   receivedReferralRewards ReferralRewardEvent[] @relation("ReferralRewardInvitee")
   rechargeSessions     RechargeSession[]
+  enterprise           Enterprise?
+  enterpriseMembers    EnterpriseMember[]
 
   @@index([status])
 }
@@ -307,7 +309,67 @@ model ReferenceUpload {
   @@index([userId, status, createdAt])
 }
 
+model Enterprise {
+  id        String @id @default(cuid())
+  ownerId   String @unique
+  seatLimit Int
+  name      String
+  createdAt DateTime @default(now())
+  owner     User @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  members   EnterpriseMember[]
+}
+
+// A pending invitation has no spending rights. Only the enterprise owner
+// funds this balance, never the member's personal wallet.
+model EnterpriseMember {
+  id               String @id @default(cuid())
+  enterpriseId     String
+  userId           String
+  joinedAt         DateTime?
+  addedByAdmin     Boolean @default(false)
+  createdAt        DateTime @default(now())
+  availableCredits Decimal @default(0) @db.Decimal(24, 6)
+  reservedCredits  Decimal @default(0) @db.Decimal(24, 6)
+  lifetimeConsumed Decimal @default(0) @db.Decimal(24, 6)
+  enterprise       Enterprise @relation(fields: [enterpriseId], references: [id], onDelete: Restrict)
+  user             User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  login            EnterpriseLogin?
+  ledger           EnterpriseLedger[]
+  requests         AiRequest[]
+  tasks            AiTask[]
+  licenses         License[]
+  sessions         AuthSession[]
+
+  @@unique([enterpriseId, userId])
+  @@index([userId])
+}
+
+// Only directly created members have credentials. Invited users retain their email login.
+model EnterpriseLogin {
+  memberId     String @id
+  username     String @unique
+  passwordHash String
+  member       EnterpriseMember @relation(fields: [memberId], references: [id], onDelete: Restrict)
+}
+
+model EnterpriseLedger {
+  id           String @id @default(cuid())
+  memberId     String
+  requestId    String?
+  type         WalletLedgerType
+  amount       Decimal @db.Decimal(24, 6)
+  balanceAfter Decimal @db.Decimal(24, 6)
+  operationKey String? @unique
+  createdAt    DateTime @default(now())
+  member       EnterpriseMember @relation(fields: [memberId], references: [id], onDelete: Restrict)
+  request      AiRequest? @relation(fields: [requestId], references: [id], onDelete: Restrict)
+  @@index([memberId, createdAt, id])
+  @@index([requestId])
+}
+
 model AiTask {
+  billingMemberId String?
+  billingMember EnterpriseMember? @relation(fields: [billingMemberId], references: [id], onDelete: Restrict)
   id          String       @id @default(cuid())
   userId      String
   type        AiTaskType
@@ -379,6 +441,8 @@ model EmailVerificationChallenge {
 }
 
 model License {
+  billingMemberId String?
+  billingMember EnterpriseMember? @relation(fields: [billingMemberId], references: [id], onDelete: Restrict)
   id              String          @id @default(cuid())
   codeHash        String          @unique
   customer        String?
@@ -400,6 +464,8 @@ model License {
 }
 
 model AuthSession {
+  billingMemberId String?
+  billingMember EnterpriseMember? @relation(fields: [billingMemberId], references: [id], onDelete: Restrict)
   id               String    @id
   userId           String
   licenseId        String?
@@ -475,6 +541,9 @@ model CreditRedemption {
 }
 
 model AiRequest {
+  billingMemberId String?
+  billingMember EnterpriseMember? @relation(fields: [billingMemberId], references: [id], onDelete: Restrict)
+  enterpriseLedger EnterpriseLedger[]
   id                String               @id @default(cuid())
   userId            String
   clientRequestId   String

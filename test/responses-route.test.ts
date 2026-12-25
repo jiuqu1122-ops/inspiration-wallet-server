@@ -206,11 +206,19 @@ describe('wallet chat over configured provider protocols', () => {
     expect(fx.getRequest()).toMatchObject({ routeId: 'backup', logicalModel: input.model });
   });
 
+  it('moves a Responses timeout before output to the compatible Chat route and settles once', async () => {
+    const fx = fixture('responses', n => n === 1 ? new Response(null, { status: 504 }) : chat());
+    await executeWalletAgentChat(fx.prisma, input);
+    expect(fx.calls.map(item => item.url)).toEqual(['https://1.1.1.1/primary/v1/responses', 'https://1.1.1.1/backup/v1/chat/completions']);
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+    expect(fx.settle).toHaveBeenCalledTimes(1);
+    expect(fx.getRequest()).toMatchObject({ routeId: 'backup', logicalModel: input.model });
+  });
+
   it.each([
     ['responses', 'lost final frame', () => stream(delta)],
     ['responses', 'failure after output', () => stream(delta, { type: 'response.failed' })],
     ['responses', 'incorrect Chat envelope', chat],
-    ['responses', 'ambiguous timeout', () => new Response(null, { status: 504 })],
     ['chat_completions', 'lost final frame', () => stream({ choices: [{ index: 0, delta: { content: 'Check' } }] })],
   ] as const)('does not replay or switch from %s after %s', async (protocol, _reason, failed) => {
     const fx = fixture(protocol, n => n === 1 ? failed() : chat());

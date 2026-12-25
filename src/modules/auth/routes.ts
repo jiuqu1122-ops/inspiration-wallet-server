@@ -8,6 +8,14 @@ import {
   rotateRefreshToken,
 } from './service.js';
 import { requestEmailCode, syncEmailLicense, verifyEmailCode } from './email-auth.js';
+import { loginEnterpriseAccount } from './enterprise-auth.js';
+import { enterprisePassword, enterpriseUsername } from './enterprise-password.js';
+
+const enterpriseLoginSchema = z.object({
+  username: enterpriseUsername, password: enterprisePassword,
+  machineId: z.string().regex(/^[a-fA-F0-9]{64}$/),
+  appVersion: z.string().trim().min(1).max(64).optional(),
+}).strict();
 
 const exchangeBodySchema = z
   .object({
@@ -64,6 +72,28 @@ function sendKnownAuthError(
 }
 
 export const authRoutes: FastifyPluginAsync = async (app) => {
+  const loginLimit = app.createRateLimit?.({
+    max: 10, timeWindow: '15 minutes',
+    keyGenerator: req => 'enterprise:' + enterpriseUsername.parse((req.body as { username: string }).username),
+  });
+  app.post('/enterprise/login', {
+    bodyLimit: 4096, config: { rateLimit: { max: 60, timeWindow: '1 minute' } },
+  }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store');
+    const parsed = enterpriseLoginSchema.safeParse(request.body);
+    if (!parsed.success) return invalidRequest(reply, '请检查子账号和密码格式');
+    const limit = await loginLimit?.(request);
+    if (limit && !limit.isAllowed && limit.isExceeded) {
+      return reply.header('Retry-After', limit.ttlInSeconds).code(429)
+        .send({ error: 'rate_limit_exceeded', message: '登录过于频繁，请稍后重试' });
+    }
+    try {
+      return await loginEnterpriseAccount(app, parsed.data);
+    } catch (error) {
+      return sendKnownAuthError(error, request, reply);
+    }
+  });
+
   app.post(
     '/email/send-code',
     {

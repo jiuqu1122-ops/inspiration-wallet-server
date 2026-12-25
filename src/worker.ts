@@ -14,6 +14,7 @@ import {
   failAiTask,
   heartbeatAiTask,
   renewTaskHeartbeat,
+  requeueFundedSettlements,
   markStaleAiTaskFailed,
 } from './modules/ai/task-service.js';
 import { recoverStaleAiRequests } from './modules/ai/request-recovery.js';
@@ -221,6 +222,7 @@ async function main() {
   let lastRequestRecoveryAt = Date.now();
   let nextLayerRecoveryAt = 0;
   let nextVideoSettlementAt = 0;
+  let nextWalletSettlementAt = 0;
   let layerRecoveryActive = false;
   const requestRecoveryIntervalMs = Math.max(
     30_000,
@@ -235,6 +237,10 @@ async function main() {
 
   while (!shuttingDown) {
     await updateHealthFile();
+    if (Date.now() >= nextWalletSettlementAt) {
+      nextWalletSettlementAt = Date.now() + 5_000;
+      await requeueFundedSettlements(prisma).catch(() => log('wallet_settlement_recovery_failed'));
+    }
     try {
       if (Date.now() >= nextVideoSettlementAt) {
         nextVideoSettlementAt = Date.now() + 5_000;

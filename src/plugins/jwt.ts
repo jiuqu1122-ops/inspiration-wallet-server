@@ -3,6 +3,7 @@ import fp from 'fastify-plugin';
 import { z } from 'zod';
 import { env } from '../config/env.js';
 import type { FastifyRequest } from 'fastify';
+import { billingContext } from '../modules/enterprise/billing.js';
 
 const accessClaimsSchema = z.object({
   sub: z.string().min(1),
@@ -49,6 +50,7 @@ export const jwtPlugin = fp(async (app) => {
     },
   });
 
+  app.addHook('onRequest', (_request, _reply, done) => billingContext.run({}, done));
   app.decorate('authenticateAccessToken', async (request, reply) => {
     let claims: z.infer<typeof accessClaimsSchema>;
     try {
@@ -70,8 +72,9 @@ export const jwtPlugin = fp(async (app) => {
         licenseId: true,
         expiresAt: true,
         revokedAt: true,
+        billingMemberId: true,
         user: { select: { status: true } },
-        license: { select: { status: true, expiresAt: true } },
+        license: { select: { status: true, expiresAt: true, billingMemberId: true } },
       },
     });
 
@@ -97,6 +100,13 @@ export const jwtPlugin = fp(async (app) => {
         error: 'session_invalid',
         message: 'The session is no longer valid',
       });
+    }
+    const memberId = session.license ? session.license.billingMemberId : session.billingMemberId;
+    if (memberId) {
+      const source = billingContext.getStore();
+      if (!source) throw new Error('Missing request billing context');
+      source.userId = claims.sub;
+      source.memberId = memberId;
     }
   });
 });

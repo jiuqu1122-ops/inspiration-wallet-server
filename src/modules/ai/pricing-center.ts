@@ -15,6 +15,7 @@ import {
 import { env } from '../../config/env.js';
 import { isFixedCanvasLlmUsageContext } from './usage-context.js';
 import type { MembershipQuotaReservationSnapshot } from '../membership/quota-billing.js';
+import { selectedMember } from '../enterprise/billing.js';
 import { isImageOperation, isImageOperationSpeed, normalizeImageOperationCreditAmount, quoteImageOperation, validateImageOperationCredits } from './image-operation-pricing.js';
 
 const CREDIT_SCALE = 1_000_000n;
@@ -155,7 +156,7 @@ export async function resolveMembershipContextCredits(
   fallback: unknown,
 ) {
   // Keep lightweight/legacy Prisma test doubles and pre-membership deployments safe.
-  if (!prisma.userMembership) return microsToCredit(creditMicros(fallback));
+  if (selectedMember(userId) || !prisma.userMembership) return microsToCredit(creditMicros(fallback));
   const membership = await prisma.userMembership.findFirst({
     where: { userId, status: 'ACTIVE', startsAt: { lte: new Date() }, expiresAt: { gt: new Date() } },
     orderBy: { expiresAt: 'desc' },
@@ -511,7 +512,7 @@ export async function capturePricingSnapshot(
   let membershipPlanId: string | undefined;
   let membershipPlanVersionId: string | undefined;
   let membershipId: string | undefined;
-  if (userId) {
+  if (userId && !selectedMember(userId)) {
     const membership = await prisma.userMembership.findFirst({
       where: { userId, status: 'ACTIVE', startsAt: { lte: new Date() }, expiresAt: { gt: new Date() } },
       orderBy: { expiresAt: 'desc' },

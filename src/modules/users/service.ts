@@ -1,4 +1,6 @@
 import type { Prisma } from '@prisma/client';
+import { enterpriseSelect, summarizeEnterprise } from '../enterprise/service.js';
+import { selectedMember } from '../enterprise/billing.js';
 import { serializeWalletBalance } from '../wallets/serialization.js';
 import { ensureReferralProfile, getMembershipForUser, getReferralBindingEligibility } from '../membership/service.js';
 
@@ -10,6 +12,7 @@ export async function getAccountSnapshot(
   const user = await prisma.user.findUnique({
     where: { id: userId },
     select: {
+      ...enterpriseSelect,
       id: true,
       email: true,
       displayName: true,
@@ -31,6 +34,7 @@ export async function getAccountSnapshot(
           id: true,
           status: true,
           edition: true,
+          billingMemberId: true,
           features: true,
           expiresAt: true,
         },
@@ -54,6 +58,7 @@ export async function getAccountSnapshot(
     getReferralBindingEligibility(prisma, user.id),
   ]);
   return {
+    enterprise: summarizeEnterprise(user, license ? license.billingMemberId : selectedMember(user.id)),
     user: {
       id: user.id,
       email: user.email,

@@ -333,6 +333,12 @@ export async function getAdminOverview(prisma: PrismaClient) {
   };
 }
 
+const enterpriseLoginSelect = {
+  where: { login: { isNot: null } },
+  select: { login: { select: { username: true } } },
+  take: 1,
+} satisfies Prisma.EnterpriseMemberFindManyArgs;
+
 export async function listAdminUsers(
   prisma: PrismaClient,
   input: { query?: string | undefined; cursor?: string | undefined; limit: number },
@@ -344,6 +350,7 @@ export async function listAdminUsers(
           OR: [
             { id: { contains: query, mode: 'insensitive' } },
             { email: { contains: query, mode: 'insensitive' } },
+            { enterpriseMembers: { some: { login: { username: { contains: query, mode: 'insensitive' } } } } },
             { displayName: { contains: query, mode: 'insensitive' } },
             { licenses: { some: { customer: { contains: query, mode: 'insensitive' } } } },
           ],
@@ -355,6 +362,7 @@ export async function listAdminUsers(
     select: {
       id: true,
       email: true,
+      enterpriseMembers: enterpriseLoginSelect,
       displayName: true,
       emailVerifiedAt: true,
       entitlementExpiresAt: true,
@@ -393,6 +401,7 @@ export async function listAdminUsers(
     items: page.map((user) => ({
       id: user.id,
       email: user.email,
+      enterpriseUsername: user.enterpriseMembers[0]?.login?.username,
       displayName: user.displayName,
       emailVerifiedAt: user.emailVerifiedAt?.toISOString() ?? null,
       entitlementExpiresAt: user.entitlementExpiresAt?.toISOString() ?? null,
@@ -419,6 +428,7 @@ export async function getAdminUser(prisma: PrismaClient, userId: string) {
     select: {
       id: true,
       email: true,
+      enterpriseMembers: enterpriseLoginSelect,
       displayName: true,
       emailVerifiedAt: true,
       entitlementExpiresAt: true,
@@ -467,6 +477,7 @@ export async function getAdminUser(prisma: PrismaClient, userId: string) {
   return {
     id: user.id,
     email: user.email,
+    enterpriseUsername: user.enterpriseMembers[0]?.login?.username,
     displayName: user.displayName,
     emailVerifiedAt: user.emailVerifiedAt?.toISOString() ?? null,
     entitlementExpiresAt: user.entitlementExpiresAt?.toISOString() ?? null,
@@ -663,7 +674,7 @@ export async function updateAdminAuthorization(
       await transaction.license.updateMany({
         where: {
           userId: user.id,
-          OR: [{ id: { startsWith: 'emaildev_' } }, { id: { startsWith: 'trial_' } }],
+          OR: [{ id: { startsWith: 'emaildev_' } }, { id: { startsWith: 'entdev_' } }, { id: { startsWith: 'trial_' } }],
         },
         data: {
           ...(input.displayName ? { customer: input.displayName.trim() } : {}),

@@ -1,3 +1,4 @@
+import { billingAccount } from '../enterprise/billing.js';
 import { buildFailureDiagnostic, readFailureDiagnostic } from './failure-diagnostic.js';
 import { Prisma, type AiRequest, type PrismaClient } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -49,6 +50,7 @@ export async function settleVideoRequestIfTerminal(prisma: PrismaClient, request
     if (request.videoTasks.length === 0
       || request.videoTasks.some(task => !VIDEO_TASK_TERMINAL_STATUSES.has(task.status))) return null;
 
+    const billing = billingAccount(transaction, request.userId, request.billingMemberId);
     const succeeded = request.videoTasks.filter(task => task.status === 'SUCCEEDED' && task.resultUrl);
     if (request.status === 'SUCCEEDED') {
       // Migration adopts already-charged receipts only when they were never
@@ -59,14 +61,11 @@ export async function settleVideoRequestIfTerminal(prisma: PrismaClient, request
         data: { status: 'REFUNDED', completedAt: new Date() },
       });
       if (refunded.count !== 1) return null;
-      const wallet = await transaction.wallet.update({
-        where: { userId: request.userId },
-        data: {
+      const wallet = await billing.change({
           availableCredits: { increment: request.chargedCredits },
           lifetimeConsumed: { decrement: request.chargedCredits },
-        },
-      });
-      await transaction.walletLedger.create({
+        });
+      await billing.record({
         data: {
           userId: request.userId, requestId: request.id, type: 'REFUND',
           amount: request.chargedCredits, balanceAfter: wallet.availableCredits,
@@ -91,14 +90,11 @@ export async function settleVideoRequestIfTerminal(prisma: PrismaClient, request
         },
       });
       if (claimed.count !== 1) return null;
-      const wallet = await transaction.wallet.update({
-        where: { userId: request.userId },
-        data: {
+      const wallet = await billing.change({
           availableCredits: { increment: request.estimatedCredits },
           reservedCredits: { decrement: request.estimatedCredits },
-        },
-      });
-      await transaction.walletLedger.create({
+        });
+      await billing.record({
         data: {
           userId: request.userId,
           requestId: request.id,
@@ -164,16 +160,13 @@ export async function settleVideoRequestIfTerminal(prisma: PrismaClient, request
         },
       });
     }
-    const wallet = await transaction.wallet.update({
-      where: { userId: request.userId },
-      data: {
+    const wallet = await billing.change({
         reservedCredits: { decrement: request.estimatedCredits },
         ...(releasedCredits.gt(0) ? { availableCredits: { increment: releasedCredits } } : {}),
         ...(chargedCredits.gt(0) ? { lifetimeConsumed: { increment: chargedCredits } } : {}),
-      },
-    });
+      });
     if (chargedCredits.gt(0)) {
-      await transaction.walletLedger.create({
+      await billing.record({
         data: {
           userId: request.userId,
           requestId: request.id,
@@ -185,7 +178,7 @@ export async function settleVideoRequestIfTerminal(prisma: PrismaClient, request
       });
     }
     if (releasedCredits.gt(0)) {
-      await transaction.walletLedger.create({
+      await billing.record({
         data: {
           userId: request.userId,
           requestId: request.id,

@@ -228,7 +228,7 @@ describe('wallet model retry through a real local HTTP upstream', () => {
       response.end(JSON.stringify({ error: { param, message: 'invalid schema, reasoning_effort unchanged' } }));
     };
     await executeWalletAgentChat(prisma, { ...input, reasoningEffort: 'ultra' });
-    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-0/v1/chat/completions']);
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-1/v1/chat/completions']);
     expect(calls[1]!.body).toEqual(calls[0]!.body);
     expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
   });
@@ -282,7 +282,7 @@ describe('wallet model retry through a real local HTTP upstream', () => {
     await expect(executeWalletAgentChat(prisma, input)).rejects.toMatchObject({ code: 'provider_request_failed' });
     expect(calls).toHaveLength(6);
     expect(calls[0]!.path).toContain('/route-0/');
-    expect(calls.slice(1).every(call => call.path.includes('/route-1/'))).toBe(true);
+    expect(calls.map(call => call.path.split('/')[1])).toEqual(['route-0', 'route-1', 'route-2', 'route-1', 'route-2', 'route-1']);
     expect(await billing(input.userId)).toEqual({ charged: 0, released: 1, requests: 1, settled: 0 });
   });
 
@@ -300,20 +300,51 @@ describe('wallet model retry through a real local HTTP upstream', () => {
     expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
   });
 
-  it.each([504, 524])('does not replay an ambiguous HTTP %s result', async status => {
-    const input = await fixture(`unknown-${status}`, 2);
+  it.each([504, 524])('switches once to a distinct channel for HTTP %s without output', async status => {
+    const input = await fixture(`unknown-${status}`, 3);
     respond = response => refuse(response, status);
     await expect(executeWalletAgentChat(prisma, input)).rejects.toMatchObject({ code: 'agent_upstream_result_unknown' });
-    expect(calls).toHaveLength(1);
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-1/v1/chat/completions']);
     expect((await billing(input.userId)).settled).toBe(0);
   });
 
-  it('does not replay a POST accepted before a connection reset without response headers', async () => {
+  it('tries one different channel on a connection reset before headers', async () => {
     const input = await fixture('accepted-without-headers', 2);
     respond = response => response.destroy();
     await expect(executeWalletAgentChat(prisma, input)).rejects.toMatchObject({ code: 'agent_upstream_result_unknown' });
-    expect(calls).toHaveLength(1);
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-1/v1/chat/completions']);
     expect((await billing(input.userId)).settled).toBe(0);
+  });
+
+  it('starts a reconciled retry on a different channel than the last unconfirmed route', async () => {
+    const input = await fixture('reconciled', 3);
+    const workerId = 'reconciliation-worker';
+    const run = async (requestId: string) => {
+      const { task } = await createAiTask(prisma, input.userId, { type: 'agent_chat', protocolVersion: 2,
+        requestId, payload: { model: input.model, messages: input.messages, usageContext: 'chat' } });
+      const claimed = await claimNextAiTask(prisma, workerId);
+      expect(claimed?.id).toBe(task.id);
+      return runClaimedModelTask(prisma, claimed!, { taskId: task.id, workerId,
+        attemptId: claimed!.attemptId!, leaseToken: claimed!.leaseToken! });
+    };
+    const root = 'dsh-turn-a1-b2';
+    respond = response => refuse(response, 504);
+    expect(await run(root)).toBe('failed');
+    expect(calls.map(c => c.path.split('/')[1])).toEqual(['route-0', 'route-1']);
+    const request = await prisma.aiRequest.findFirstOrThrow({ where: { userId: input.userId }, include: { route: true } });
+    expect(request.route?.priority).toBe(1);
+    respond = response => succeed(response);
+    expect(await run(root + '.dsh-r2')).toBe('completed');
+    expect(calls[2]?.path).toContain('/route-2/');
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 1, requests: 2, settled: 1 });
+  });
+
+  it.each(['', '{}', '{"choices":[]}', '{"error":{"message":"server overloaded"}}'])('switches on an empty reply %s and charges only the successful route', async body => {
+    const input = await fixture('missing-reply-' + body.length, 2);
+    respond = response => calls.length === 1 ? response.end(body) : succeed(response);
+    await expect(executeWalletAgentChat(prisma, input)).resolves.toMatchObject({ choices: [{ message: { content: 'finished' } }] });
+    expect(calls.map(call => call.path)).toEqual(['/route-0/v1/chat/completions', '/route-1/v1/chat/completions']);
+    expect(await billing(input.userId)).toEqual({ charged: 1, released: 0, requests: 1, settled: 1 });
   });
 
   it('does not replay an accepted partial stream or switch its canonical route', async () => {

@@ -1,3 +1,4 @@
+import { billingAccount, selectedMember } from '../enterprise/billing.js';
 import { Prisma, type AiRequest, type PrismaClient } from '@prisma/client';
 import { creditDecimal, serializeCredit } from '../wallets/credit-amount.js';
 import { calculateSnapshotCharge, toInputJson, type PricingSnapshot } from './pricing-center.js';
@@ -33,19 +34,18 @@ export async function reserveOperationCredits(
       const existing = await transaction.aiRequest.findUnique({ where: { userId_clientRequestId: identity } });
       if (existing) return { created: false, request: existing };
       const estimatedCredits = creditDecimal(calculateSnapshotCharge(snapshot).totalCredits);
-      const claimed = await transaction.wallet.updateMany({
-        where: { userId: input.userId, availableCredits: { gte: estimatedCredits } },
-        data: { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } },
-      });
+      const billingMemberId = selectedMember(input.userId);
+      const billing = billingAccount(transaction, input.userId, billingMemberId);
+      const claimed = await billing.debit(estimatedCredits, { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } }, true);
       if (claimed.count !== 1) throw new CloudAiError('insufficient_credits', '授权钱包余额不足', 402);
       const request = await transaction.aiRequest.create({ data: {
-        ...identity, logicalModel: snapshot.canonicalModelKey, capability: 'IMAGE', status: 'RESERVED',
+        ...identity, billingMemberId, logicalModel: snapshot.canonicalModelKey, capability: 'IMAGE', status: 'RESERVED',
         canonicalModelId: snapshot.canonicalModelId, routeId: snapshot.routeId,
         priceVersionId: snapshot.priceVersionId, pricingSnapshot: toInputJson(snapshot),
         estimatedCredits, result: initialJournal,
       } });
-      const wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
-      await transaction.walletLedger.create({ data: {
+      const wallet = await billing.balance();
+      await billing.record({ data: {
         userId: input.userId, requestId: request.id, type: 'RESERVE', amount: estimatedCredits.negated(),
         balanceAfter: wallet.availableCredits, description: '图片操作预扣',
       } });
@@ -99,15 +99,16 @@ export async function settleOperationCredits(
       requestId, canonicalModelId: snapshot.canonicalModelId, routeId: snapshot.routeId,
       priceVersionId: snapshot.priceVersionId, chargedCredits, breakdown: toInputJson(breakdown),
     } });
-    const wallet = await transaction.wallet.update({ where: { userId }, data: {
+    const billing = billingAccount(transaction, userId, request.billingMemberId);
+    const wallet = await billing.change({
       reservedCredits: { decrement: estimatedCredits }, lifetimeConsumed: { increment: chargedCredits },
       ...(refund.gt(0) ? { availableCredits: { increment: refund } } : {}),
-    } });
-    await transaction.walletLedger.create({ data: {
+    });
+    await billing.record({ data: {
       userId, requestId, type: 'CHARGE', amount: chargedCredits,
       balanceAfter: wallet.availableCredits, description: '图片操作结算',
     } });
-    if (refund.gt(0)) await transaction.walletLedger.create({ data: {
+    if (refund.gt(0)) await billing.record({ data: {
       userId, requestId, type: 'RELEASE', amount: refund,
       balanceAfter: wallet.availableCredits, description: '图片操作释放剩余预扣',
     } });
@@ -135,10 +136,11 @@ export async function releaseOperationCredits(
     });
     if (claimed.count !== 1) return;
     const credits = creditDecimal(request.estimatedCredits);
-    const wallet = await transaction.wallet.update({ where: { userId }, data: {
+    const billing = billingAccount(transaction, userId, request.billingMemberId);
+    const wallet = await billing.change({
       availableCredits: { increment: credits }, reservedCredits: { decrement: credits },
-    } });
-    await transaction.walletLedger.create({ data: {
+    });
+    await billing.record({ data: {
       userId, requestId, type: 'RELEASE', amount: credits,
       balanceAfter: wallet.availableCredits, description: '图片操作失败，释放预扣',
     } });

@@ -673,7 +673,7 @@ describe('wallet image provider normalization', () => {
     const requestRow = { id: 'image-request-1', userId: 'user-1', status: 'RESERVED' };
     const transaction = {
       aiRequest: {
-        findUnique: vi.fn(async () => null),
+        findUnique: vi.fn(async () => ({ ...requestRow, estimatedCredits: 10n })).mockResolvedValueOnce(null),
         create: vi.fn(async () => requestRow),
         update: vi.fn(async () => requestRow),
         updateMany: vi.fn(async () => ({ count: 1 })),
@@ -772,7 +772,7 @@ describe('wallet image provider normalization', () => {
     const requestRow = { id: 'image-request-uselg-task-failover', userId: 'user-1', status: 'RESERVED' };
     const transaction = {
       aiRequest: {
-        findUnique: vi.fn(async () => null),
+        findUnique: vi.fn(async () => ({ ...requestRow, estimatedCredits: 10n })).mockResolvedValueOnce(null),
         create: vi.fn(async () => requestRow),
         update: vi.fn(async () => requestRow),
         updateMany: vi.fn(async () => ({ count: 1 })),
@@ -857,15 +857,15 @@ describe('wallet image provider normalization', () => {
     ]);
   });
 
-  it('keeps desktop failover on HTTP 5xx and extends transient failures only for tablet requests', () => {
+  it('uses the same provider failures for desktop and tablet without guessing about lost submissions', () => {
     expect(isImageProviderFailoverStatus(500)).toBe(true);
     expect(isImageProviderFailoverStatus(503)).toBe(true);
     expect(isImageProviderFailoverStatus(599)).toBe(true);
     expect(isImageProviderFailoverStatus(0)).toBe(false);
-    expect(isImageProviderFailoverStatus(429)).toBe(false);
+    expect(isImageProviderFailoverStatus(429)).toBe(true);
     expect(isImageProviderFailoverStatus(400)).toBe(false);
     expect(isImageProviderFailoverStatus(422)).toBe(false);
-    expect(isTabletImageProviderFailoverStatus(0)).toBe(true);
+    expect(isTabletImageProviderFailoverStatus(0)).toBe(false);
     expect(isTabletImageProviderFailoverStatus(401)).toBe(true);
     expect(isTabletImageProviderFailoverStatus(408)).toBe(true);
     expect(isTabletImageProviderFailoverStatus(429)).toBe(true);

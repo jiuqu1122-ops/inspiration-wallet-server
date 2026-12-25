@@ -269,6 +269,7 @@ export async function rotateRefreshToken(app: FastifyInstance, refreshToken: str
       data: {
         id: nextSessionId,
         userId: session.userId,
+        billingMemberId: session.billingMemberId,
         ...(session.licenseId ? { licenseId: session.licenseId } : {}),
         refreshTokenHash: hashRefreshToken(nextTokens.refreshToken),
         expiresAt: sessionExpiration(licenseExpiresAt),

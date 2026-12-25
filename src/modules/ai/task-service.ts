@@ -1,11 +1,12 @@
 import { AiTaskStatus, AiTaskType, Prisma, type AiTask, type PrismaClient } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
-import { CloudAiError, releaseCreditsInTransaction, sanitizeAgentUpstreamDetail } from './service.js';
+import { CloudAiError, releaseCreditsInTransaction, sanitizeAgentUpstreamDetail, SettlementCreditsRequired } from './service.js';
 import { appendTaskEventsInTransaction } from './task-events.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
 import type { CreateAiTaskInput } from './task-schema.js';
 import { ChatReferenceMissingError } from './reference-upload-service.js';
 import { storageService } from '../storage/service.js';
+import { selectedMember } from '../enterprise/billing.js';
 
 export type PublicTaskError = {
   code: string;
@@ -110,6 +111,7 @@ export async function createAiTask(
         select: admissionSelect,
         data: {
           ...key,
+          billingMemberId: selectedMember(userId),
           protocolVersion: input.protocolVersion ?? 1,
           payloadHash,
           attemptId: randomUUID(),
@@ -168,6 +170,9 @@ export async function cancelUserAiTask(prisma: PrismaClient, userId: string, tas
         id: taskId,
         userId,
         status: { in: [AiTaskStatus.QUEUED, AiTaskStatus.RUNNING] },
+        // A completed provider call is no longer cancellable while its
+        // durable receipt is waiting for payment, even after a top-up.
+        completionCheckpoint: { equals: Prisma.DbNull },
       },
       data: {
         status: AiTaskStatus.CANCELLED,
@@ -204,6 +209,7 @@ async function releaseTaskRequest(transaction: Prisma.TransactionClient, taskId:
 }
 
 const executionSelect = {
+  billingMemberId: true,
   id: true, userId: true, requestId: true, type: true, protocolVersion: true,
   retryCount: true, createdAt: true, attemptId: true, leaseToken: true,
 } satisfies Prisma.AiTaskSelect;
@@ -309,7 +315,11 @@ export async function completeAiTask(
   });
 }
 
-export function sanitizeTaskError(error: unknown): PublicTaskError {
+export function sanitizeTaskError(error: unknown, enterprise = false): PublicTaskError {
+  if (error instanceof CloudAiError && error.code === 'insufficient_credits') {
+    return { code: 'INSUFFICIENT_CREDITS', message: enterprise
+      ? '企业额度不足，请联系企业主补充分配后再继续。' : '积分不足，请充值后再继续。' };
+  }
   if (error instanceof ChatReferenceMissingError) {
     return { code: 'CHAT_REFERENCE_MISSING', message: error.message };
   }
@@ -329,7 +339,6 @@ export function sanitizeTaskError(error: unknown): PublicTaskError {
     provider_request_failed: 'UPSTREAM_UNAVAILABLE',
     agent_upstream_result_unknown: 'UPSTREAM_RESULT_UNKNOWN',
     provider_invalid_response: 'UPSTREAM_INVALID_RESPONSE',
-    insufficient_credits: 'INSUFFICIENT_CREDITS',
     TASK_TIMEOUT: 'TASK_TIMEOUT',
   };
   const code = knownCodes[rawCode] ?? 'TASK_FAILED';
@@ -341,9 +350,9 @@ export function sanitizeTaskError(error: unknown): PublicTaskError {
 
 // Failure checks only need presence. JSON null also deserializes to JS null.
 export async function readTaskRecoveryState(db: Prisma.TransactionClient, taskId: string) {
-  type State = Pick<AiTask, 'protocolVersion' | 'attemptId' | 'status'> & { hasCheckpoint: boolean };
+  type State = Pick<AiTask, 'protocolVersion' | 'attemptId' | 'status' | 'billingMemberId'> & { hasCheckpoint: boolean };
   const [state] = await db.$queryRaw<State[]>`
-    SELECT "protocolVersion", "attemptId", status::text AS status,
+    SELECT "protocolVersion", "attemptId", "billingMemberId", status::text AS status,
       ("completionCheckpoint" IS NOT NULL AND "completionCheckpoint" <> 'null'::jsonb) AS "hasCheckpoint"
     FROM "AiTask" WHERE id = ${taskId}`;
   return state;
@@ -360,15 +369,31 @@ export async function failAiTask(
   return prisma.$transaction(async transaction => {
     const existing = await readTaskRecoveryState(transaction, taskId);
     if (existing?.hasCheckpoint) {
+      if (error instanceof SettlementCreditsRequired && existing.status === 'RUNNING' && existing.attemptId) {
+        const detail = { code: 'INSUFFICIENT_CREDITS_PENDING', message: error.message, requiredCredits: error.requiredCredits };
+        // Terminal for both legacy polling and SSE. Keep completedAt null so
+        // retention cannot archive the unpaid checkpoint or the original hold.
+        const paused = await transaction.aiTask.updateMany({
+          where: { id: taskId, workerId, ...(leaseToken ? { leaseToken } : {}), status: 'RUNNING',
+            attemptId: existing.attemptId, completionCheckpoint: { not: Prisma.DbNull } },
+          data: { status: 'FAILED', stage: 'awaiting_credits', error: detail, completedAt: null,
+            workerId: null, leaseToken: null, heartbeatAt: now },
+        });
+        if (paused.count === 1) await appendTaskEventsInTransaction(transaction, taskId, existing.attemptId, [{
+          type: 'task.failed', payload: { error: detail, billingStatus: 'pending', upstreamOutcome: 'completed' },
+        }]);
+        return paused;
+      }
       return transaction.aiTask.updateMany({ where: { id: taskId, workerId, ...(leaseToken ? { leaseToken } : {}), status: AiTaskStatus.RUNNING },
         data: { stage: 'settlement_pending', heartbeatAt: now } });
     }
+    const publicError = sanitizeTaskError(error, !!existing?.billingMemberId);
     const failed = await transaction.aiTask.updateMany({
       where: { id: taskId, workerId, ...(leaseToken ? { leaseToken } : {}), status: AiTaskStatus.RUNNING, completionCheckpoint: { equals: Prisma.DbNull } },
       data: {
         status: AiTaskStatus.FAILED,
         stage: 'failed',
-        error: sanitizeTaskError(error),
+        error: publicError,
         completedAt: now,
         heartbeatAt: now,
       },
@@ -376,12 +401,28 @@ export async function failAiTask(
   if (failed.count === 1 && existing) {
     await releaseTaskRequest(transaction, taskId, error);
     if (existing.protocolVersion === 2) await appendTaskEventsInTransaction(transaction, taskId, existing.attemptId!, [{
-      type: 'task.failed', payload: { error: sanitizeTaskError(error), billingStatus: 'released',
-        upstreamOutcome: sanitizeTaskError(error).code === 'UPSTREAM_RESULT_UNKNOWN' ? 'unknown' : 'failed' },
+      type: 'task.failed', payload: { error: publicError, billingStatus: 'released',
+        upstreamOutcome: publicError.code === 'UPSTREAM_RESULT_UNKNOWN' ? 'unknown' : 'failed' },
     }]);
   }
   return failed;
   });
+}
+
+// Check only paused rows, without reading the potentially huge checkpoint.
+// Claiming and charging still use the existing lease and atomic balance guard.
+export async function requeueFundedSettlements(prisma: PrismaClient) {
+  return prisma.$executeRaw`
+    UPDATE "AiTask" AS t
+    SET status = 'RUNNING', stage = 'settlement_pending', "heartbeatAt" = NOW(),
+        "updatedAt" = NOW(), error = NULL
+    WHERE t.status = 'FAILED' AND t.stage = 'awaiting_credits'
+      AND t."completionCheckpoint" IS NOT NULL AND t.error->>'code' = 'INSUFFICIENT_CREDITS_PENDING'
+      AND CASE WHEN t."billingMemberId" IS NULL THEN
+        (SELECT w."availableCredits" FROM "Wallet" w WHERE w."userId" = t."userId")
+      ELSE (SELECT m."availableCredits" FROM "EnterpriseMember" m
+        WHERE m.id = t."billingMemberId" AND m."userId" = t."userId")
+      END >= (t.error->>'requiredCredits')::numeric`;
 }
 
 export async function markStaleAiTaskFailed(

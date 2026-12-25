@@ -1,3 +1,4 @@
+import { billingAccount, selectedMember } from '../enterprise/billing.js';
 import { buildFailureDiagnostic, type FailureDiagnostic } from './failure-diagnostic.js';
 import { Prisma, type AiCapability, type AiProviderChannel, type PrismaClient } from '@prisma/client';
 import { Agent } from 'undici';
@@ -70,6 +71,16 @@ export class CloudAiError extends Error {
   ) {
     super(message, options);
     this.name = 'CloudAiError';
+  }
+}
+
+// Only our atomic extra debit can pause a completed task. An upstream 402
+// (or a provider's insufficient_quota error) is not a user-wallet decision.
+export class SettlementCreditsRequired extends CloudAiError {
+  constructor(readonly requiredCredits: string, enterprise = false) {
+    super('insufficient_credits', enterprise
+      ? '企业额度不足，请联系企业主补充分配。额度补足后将自动结算原请求，请勿重复提交。'
+      : '积分不足，当前对话已停止。充值后将自动结算原请求，请勿重复提交。', 402);
   }
 }
 
@@ -309,7 +320,7 @@ export function isAgentAmbiguousUpstreamStatus(status: number) {
 
 export function isAgentProviderFallbackStatus(status: number) {
   return !isAgentAmbiguousUpstreamStatus(status)
-    && (status >= 500 || isAgentProtocolFallbackStatus(status));
+    && (status >= 500 || [402, 408, 425].includes(status) || isAgentProtocolFallbackStatus(status));
 }
 
 const AGENT_PROVIDER_RETRY_STATUSES = new Set([429, 502, 503, 520, 521, 522, 523]);
@@ -761,7 +772,7 @@ export class AgentCompletionSseParser {
     const record = objectValue(value);
     if (!record) return;
     if (providerFailureMessage(value)) {
-      throw new AgentUpstreamUnconfirmedError('Agent stream reported a failure after upstream acceptance');
+      throw reportedAgentFailure(value, this.blocks.size > 0);
     }
     for (const key of ['id', 'created', 'model', 'system_fingerprint', 'service_tier']) {
       if (record[key] !== undefined && record[key] !== null) this.metadata[key] = record[key];
@@ -823,7 +834,7 @@ export class AgentCompletionResponseAccumulator {
     if (this.parser) return this.parser.finish();
     const result = parseAgentCompletionResponseText(this.buffered);
     if (providerFailureMessage(result)) {
-      throw new AgentUpstreamUnconfirmedError('Agent completion reported a failure after upstream acceptance');
+      throw reportedAgentFailure(result);
     }
     // Keep complete JSON replies on the same wire contract as streamed replies.
     // Both the projected deltas and final receipt must carry the same JSON text;
@@ -978,6 +989,32 @@ class AgentUpstreamUnconfirmedError extends Error {
     super(message, { cause });
     this.name = 'AgentUpstreamUnconfirmedError';
   }
+}
+
+// Distinguish an absent reply from a stream that was already partially delivered.
+class AgentNoReplyError extends AgentUpstreamUnconfirmedError {}
+
+function isContentRejection(detail: string) {
+  return /content[_ ](?:policy|filter)|moderation|safety[_ ]system|sensitive content|安全审核|敏感内容|违规内容|审核不通过/i.test(detail);
+}
+
+function reportedAgentFailure(value: unknown, partial = false) {
+  const row = objectValue(value);
+  if (partial || Array.isArray(row?.choices) && row.choices.length || row?.output_text || Array.isArray(row?.output) && row.output.length) {
+    return new AgentUpstreamUnconfirmedError('Agent completion reported a failure after upstream acceptance');
+  }
+  const code = objectValue(row?.error)?.code;
+  const failure = providerFailureMessage(value);
+  if (isContentRejection(`${typeof code === 'string' ? code : ''} ${failure}`)) {
+    return new CloudAiError('provider_content_rejected', '上游服务拒绝处理此内容', 400);
+  }
+  return new AgentNoReplyError('Agent channel reported an error without a reply');
+}
+
+function isAgentMissingReply(error: unknown) {
+  return error instanceof AgentNoReplyError
+    || error instanceof AgentUpstreamTimeoutError
+    || error instanceof AgentUpstreamHttpError && isAgentAmbiguousUpstreamStatus(error.status);
 }
 
 function isAgentUpstreamResultUnknown(error: unknown) {
@@ -1205,7 +1242,7 @@ async function requestStreamingCompletion(
         const transportError = objectValue(error);
         const causeCode = objectValue(transportError?.cause)?.code ?? transportError?.code;
         if (typeof causeCode === 'string' && AGENT_BEFORE_CONNECT_ERRORS.has(causeCode)) throw error;
-        throw new AgentUpstreamUnconfirmedError('Agent request outcome is unknown after transport failure', error);
+        throw new AgentNoReplyError('Agent request outcome is unknown after transport failure', error);
       } finally {
         if (firstResponseTimeout !== undefined) clearTimeout(firstResponseTimeout);
         firstResponseTimeout = undefined;
@@ -1217,7 +1254,7 @@ async function requestStreamingCompletion(
     if (chat && (response.status === 400 || response.status === 422)) {
       if (reasoningEffort !== undefined) failure = await agentHttpError(response, redactInlineImages, reasoningEffort);
       else await response.body?.cancel().catch(() => undefined);
-      if (!failure?.effortRejected) {
+      if (!failure?.effortRejected && !isContentRejection(failure?.detail ?? '')) {
         controller.signal.throwIfAborted();
         response = await sendAndWaitForFirstResponse(false);
         failure = undefined;
@@ -1244,7 +1281,7 @@ async function requestStreamingCompletion(
     throw failure;
   }
   if (!response.body) {
-    throw new AgentUpstreamUnconfirmedError('Agent channel returned an empty body');
+    throw new AgentNoReplyError('Agent channel returned an empty body');
   }
 
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
@@ -1298,11 +1335,19 @@ async function requestStreamingCompletion(
     }
     accumulator.push(decoder.decode());
     result = accumulator.finish();
+    const reply = objectValue(result);
+    if (!reply || !Object.keys(reply).length || (Array.isArray(reply.choices) && !reply.choices.length && !reply.output_text)) {
+      throw new AgentNoReplyError('Agent channel returned no completion');
+    }
     const finalEvents = accumulator.drainEvents();
     if (finalEvents.length) await options?.onModelEvents?.(finalEvents);
   } catch (error) {
     controller.abort();
-    if (options?.signal?.aborted || isAgentUpstreamResultUnknown(error)) throw error;
+    if (options?.signal?.aborted || error instanceof CloudAiError && error.code === 'provider_content_rejected') throw error;
+    if (byteCount === 0 || error instanceof CloudAiError && error.code === 'provider_invalid_response') {
+      throw new AgentNoReplyError('Agent channel returned no usable reply', error);
+    }
+    if (isAgentUpstreamResultUnknown(error)) throw error;
     // A successful HTTP response establishes that the request reached the
     // gateway, even when the body fails to read or parse before content arrives.
     throw new AgentUpstreamUnconfirmedError('Agent channel response could not be confirmed', error);
@@ -1489,7 +1534,9 @@ export async function reserveCredits(
     if (existing) {
       throw new CloudAiError('duplicate_request', '该 Agent 请求已经提交过', 409);
     }
-    const membershipQuota = input.capability === 'LLM' && input.pricingSnapshot
+    const billingMemberId = selectedMember(input.userId);
+    const billing = billingAccount(transaction, input.userId, billingMemberId);
+    const membershipQuota = !billingMemberId && input.capability === 'LLM' && input.pricingSnapshot
       ? await reserveMembershipQuota(transaction, {
         userId: input.userId,
         snapshot: input.pricingSnapshot,
@@ -1503,17 +1550,21 @@ export async function reserveCredits(
     // token accounting. Requests with remaining quota are therefore settled
     // after usage instead of requiring wallet balance up front.
     const credits = membershipQuota ? creditDecimal(0) : requestedCredits;
-    const updated = await transaction.wallet.updateMany({
-      where: { userId: input.userId, availableCredits: { gte: credits } },
-      data: {
+    // A tiny positive balance must not admit unlimited post-billed requests
+    // after an earlier completion could not be paid for. Preserve free plans.
+    if (input.task && input.capability === 'LLM' && credits.gt(0) && await transaction.aiTask.findFirst({
+      where: { userId: input.userId, billingMemberId, status: 'FAILED', stage: 'awaiting_credits' }, select: { id: true },
+    })) throw new CloudAiError('insufficient_credits', billingMemberId
+      ? '企业额度不足，请联系企业主补充分配并等待原请求结算后再继续。'
+      : '积分不足，请充值并等待原请求结算后再继续。', 402);
+    const updated = await billing.debit(credits, {
         availableCredits: { decrement: credits },
         reservedCredits: { increment: credits },
-      },
-    });
+      }, true);
     if (updated.count !== 1) {
       throw new CloudAiError('insufficient_credits', '授权钱包余额不足', 402);
     }
-    const wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
+    const wallet = await billing.balance();
     const canonicalModelId = reservationSnapshot?.canonicalModelId ?? input.canonicalModelId;
     const routeId = reservationSnapshot?.routeId ?? input.routeId;
     const request = await transaction.aiRequest.create({
@@ -1521,6 +1572,7 @@ export async function reserveCredits(
       data: {
         userId: input.userId,
         clientRequestId: input.clientRequestId,
+        billingMemberId,
         capability: input.capability,
         logicalModel: input.logicalModel,
         ...(canonicalModelId ? {
@@ -1540,7 +1592,7 @@ export async function reserveCredits(
       select: { id: true },
       where: { id: input.task.taskId }, data: { aiRequestId: request.id },
     });
-    await transaction.walletLedger.create({
+    await billing.record({
       data: {
         userId: input.userId,
         requestId: request.id,
@@ -1616,13 +1668,14 @@ export async function settleCredits(
     const where: Prisma.AiRequestWhereInput = { id: requestId, userId, status: { in: ['RESERVED', 'PROCESSING'] },
       ...(settlement?.resultCondition ? { result: settlement.resultCondition } : {}) };
     const request = await transaction.aiRequest.findFirst({ where, select: {
-      estimatedCredits: true, pricingSnapshot: true, canonicalModelId: true, routeId: true,
+      billingMemberId: true, estimatedCredits: true, pricingSnapshot: true, canonicalModelId: true, routeId: true,
       priceVersionId: true, capability: true, logicalModel: true,
     } });
     if (!request) {
       if (settlement?.task) throw new CloudAiError('task_settlement_conflict', 'Task request has already reached a terminal state', 409);
       return;
     }
+    const billing = billingAccount(transaction, userId, request.billingMemberId);
     const reserved = creditDecimal(request.estimatedCredits);
     const quota = membershipQuotaFromPricingSnapshot(request.pricingSnapshot);
     const actualUnits = quota?.type === 'LLM_TOKENS' && settlement?.billingResult
@@ -1678,29 +1731,24 @@ export async function settleCredits(
     // remaining balance.
     let wallet;
     if (extra.gt(0)) {
-      const updated = await transaction.wallet.updateMany({
-        where: { userId, availableCredits: { gte: extra } },
-        data: {
-          reservedCredits: { decrement: reserved },
-          availableCredits: { decrement: extra },
-          lifetimeConsumed: { increment: charged },
-        },
+      const updated = await billing.debit(extra, {
+        reservedCredits: { decrement: reserved },
+        availableCredits: { decrement: extra },
+        lifetimeConsumed: { increment: charged },
       });
       if (updated.count !== 1) {
+        if (settlement?.task) throw new SettlementCreditsRequired(extra.toFixed(6), !!request.billingMemberId);
         throw new CloudAiError('insufficient_credits', '授权钱包余额不足', 402);
       }
-      wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId } });
+      wallet = await billing.balance();
     } else {
-      wallet = await transaction.wallet.update({
-        where: { userId },
-        data: {
+      wallet = await billing.change({
           reservedCredits: { decrement: reserved },
           ...(release.gt(0) ? { availableCredits: { increment: release } } : {}),
           lifetimeConsumed: { increment: charged },
-        },
-      });
+        });
     }
-    await transaction.walletLedger.create({
+    await billing.record({
       data: {
         userId,
         requestId,
@@ -1712,7 +1760,7 @@ export async function settleCredits(
       },
     });
     if (release.gt(0)) {
-      await transaction.walletLedger.create({
+      await billing.record({
         data: {
           userId,
           requestId,
@@ -1758,7 +1806,7 @@ export async function releaseCredits(prisma: PrismaClient, userId: string, reque
 export async function releaseCreditsInTransaction(transaction: Prisma.TransactionClient, userId: string, requestId: string,
   failureDiagnostic?: FailureDiagnostic, result?: Prisma.InputJsonObject, resultCondition?: Prisma.AiRequestWhereInput['result']) {
     const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
-      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true, capability: true } });
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true, billingMemberId: true, capability: true } });
     if (!request || request.userId !== userId || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
     await releaseMembershipQuota(transaction, request.pricingSnapshot);
     const claimed = await transaction.aiRequest.updateMany({
@@ -1769,15 +1817,13 @@ export async function releaseCreditsInTransaction(transaction: Prisma.Transactio
       },
     });
     if (claimed.count !== 1) return;
+    const billing = billingAccount(transaction, userId, request.billingMemberId);
     const credits = request.estimatedCredits;
-    const wallet = await transaction.wallet.update({
-      where: { userId },
-      data: {
+    const wallet = await billing.change({
         availableCredits: { increment: credits },
         reservedCredits: { decrement: credits },
-      },
-    });
-    await transaction.walletLedger.create({
+      });
+    await billing.record({
       data: {
         userId,
         requestId,
@@ -1804,6 +1850,23 @@ export async function releaseRequestCreditsForClientRequest(
 }
 
 export const releaseAgentCreditsForClientRequest = releaseRequestCreditsForClientRequest;
+
+// The desktop gives a replacement request the next round ID only after
+// reconciling the original task. Never infer this relationship from a prompt.
+async function previousUnconfirmedChannel(prisma: PrismaClient, userId: string, requestId: string, modelId: string) {
+  const match = /^(.+)\.dsh-r(\d+)$/.exec(requestId);
+  const round = Number(match?.[2]);
+  if (!match || !Number.isSafeInteger(round) || round < 2) return null;
+  const previousId = round === 2 ? match[1]! : `${match[1]}.dsh-r${round - 1}`;
+  const previous = await prisma.aiTask.findUnique({
+    where: { userId_type_requestId: { userId, type: 'AGENT_CHAT', requestId: previousId } },
+    select: { status: true, error: true, aiRequest: { select: { canonicalModelId: true, route: { select: { channelId: true } } } } },
+  });
+  const code = objectValue(previous?.error)?.code;
+  if (previous?.status !== 'FAILED' || previous.aiRequest?.canonicalModelId !== modelId
+    || code !== 'UPSTREAM_RESULT_UNKNOWN' && code !== 'WORKER_LOST') return null;
+  return previous.aiRequest.route?.channelId;
+}
 
 export async function executeWalletAgentChat(
   prisma: PrismaClient,
@@ -1975,11 +2038,26 @@ export async function executeWalletAgentChat(
     const failures: string[] = [];
     let result: unknown;
     let requestAttempt = 0;
-    const deferredProviderChannels = new Set<string>();
-    let successfulRouteId = route?.id ?? null;
-    for (const [index, attempt] of providerAttempts.entries()) {
+    // Try distinct configured channels first. A transient failure rejoins at
+    // the end of the queue, behind any other available channel.
+    const pending = providerAttempts.map(attempt => ({ ...attempt, retries: 0, retryAfterMs: 0 }));
+    if (options?.task && canonicalModel && pending.length > 1) {
+      const previous = await previousUnconfirmedChannel(prisma, input.userId, input.clientRequestId, canonicalModel.id);
+      if (previous) {
+        const last = pending.findIndex(item => item.provider.id === previous);
+        if (last >= 0) {
+          pending.push(...pending.splice(0, last + 1));
+          pending.sort((a, b) => Number(a.provider.id === previous) - Number(b.provider.id === previous));
+        }
+      }
+    }
+    let missingReplySwitched = false;
+    let activeRouteId = route?.id ?? null;
+    let successfulRouteId = activeRouteId;
+    while (pending.length && requestAttempt < AGENT_MAX_MODEL_ATTEMPTS) {
+      options?.signal?.throwIfAborted();
+      const attempt = pending.shift()!;
       const { provider, route: providerRoute } = attempt;
-      if (deferredProviderChannels.has(provider.id)) continue;
       let discoveredModels: string[] = [];
       if (effectiveAutomaticModelSelection) {
         try {
@@ -2014,8 +2092,22 @@ export async function executeWalletAgentChat(
         usageContext,
         resolution: null,
         aspectRatio: null,
-        fallbackType: index === 0 ? 'none' : 'same_canonical_route',
+        fallbackType: requestAttempt === 0 ? 'none' : 'same_canonical_route',
       });
+      if (options?.task && providerRoute && activeRouteId !== providerRoute.id) {
+        const moved = await prisma.aiRequest.updateMany({
+          where: { id: requestId, userId: input.userId, status: { in: ['RESERVED', 'PROCESSING'] } },
+          data: { routeId: providerRoute.id },
+        });
+        if (moved.count !== 1) throw new CloudAiError('request_not_active', '对话请求已结束', 409);
+        activeRouteId = providerRoute.id;
+      }
+      if (requestAttempt) {
+        await emitAgentProgress(options, { stage: 'retrying', progress: 10, provider: provider.name,
+          model: initialModel ?? '', attempt: requestAttempt + 1 });
+        if (attempt.retries) await waitForAgentProviderRetry(attempt.retries - 1, options?.signal, attempt.retryAfterMs);
+        options?.signal?.throwIfAborted();
+      }
       try {
         requestAttempt += 1;
         result = await requestAgentCompletionFromProvider(
@@ -2034,68 +2126,35 @@ export async function executeWalletAgentChat(
             : new Error('Task cancelled');
         }
         if (modelEventsObserved) throw new AgentUpstreamUnconfirmedError('Model output was already observed; provider replay is forbidden', error);
-        if (error instanceof ReferenceUploadError || isAgentUpstreamResultUnknown(error)) throw error;
-        let finalError = error;
-        const retriedModels: string[] = [];
-        if (canRetrySingleAgentProvider(error)) {
-          const failedModel = resolveConfiguredAgentModel(provider, providerAttemptInput.model) || '';
-          // One wallet request owns the retry budget. Never multiply it by the
-          // number of routes, and never turn a retry into another model choice.
-          const retryModel = failedModel || null;
-          while (requestAttempt < AGENT_MAX_MODEL_ATTEMPTS && canRetrySingleAgentProvider(finalError)) {
-            await emitAgentProgress(options, {
-              stage: 'retrying',
-              progress: 10,
-              provider: provider.name,
-              model: retryModel ?? failedModel,
-              attempt: requestAttempt + 1,
-            });
-            await waitForAgentProviderRetry(requestAttempt - 1, options?.signal,
-              finalError instanceof AgentUpstreamHttpError ? finalError.retryAfterMs : undefined);
-            try {
-              requestAttempt += 1;
-              result = await requestAgentCompletionFromProvider(
-                provider,
-                retryModel ? { ...providerAttemptInput, model: retryModel } : providerAttemptInput,
-                false,
-                executionOptions,
-                requestAttempt,
-              );
-              successfulRouteId = providerRoute?.id ?? null;
-              break;
-            } catch (retryError) {
-              if (options?.signal?.aborted) {
-                throw options.signal.reason instanceof Error
-                  ? options.signal.reason
-                  : new Error('Task cancelled');
-              }
-              if (modelEventsObserved) throw new AgentUpstreamUnconfirmedError('Model output was already observed; provider replay is forbidden', retryError);
-              if (retryError instanceof ReferenceUploadError || isAgentUpstreamResultUnknown(retryError)) throw retryError;
-              finalError = retryError;
-              retriedModels.push(retryModel || failedModel || 'default');
-            }
-          }
-          if (result !== undefined) break;
+        if (error instanceof ReferenceUploadError || error instanceof CloudAiError && error.code === 'provider_content_rejected') throw error;
+        if (error instanceof AgentUpstreamHttpError && isContentRejection(error.detail)) {
+          throw new CloudAiError('provider_content_rejected', '上游服务拒绝处理此内容', 400);
         }
-        const modelDetail = retriedModels.length > 0
-          ? `（同渠道已重试模型 ${retriedModels.join(' → ')}）`
-          : '';
+        const finalError = error;
+        const retryable = canRetrySingleAgentProvider(error);
+        const missingReply = isAgentMissingReply(error);
+        const retryAfterMs = error instanceof AgentUpstreamHttpError ? error.retryAfterMs ?? 0 : 0;
+        // Never bypass a backoff or replay an uncertain POST through an alias.
+        if (retryable || missingReply || retryAfterMs > 0) {
+          for (let i = pending.length - 1; i >= 0; i--) {
+            if (pending[i]!.provider.id === provider.id) pending.splice(i, 1);
+          }
+        }
+        if (isAgentUpstreamResultUnknown(error)) {
+          if (!missingReply || missingReplySwitched || !pending.length || requestAttempt >= AGENT_MAX_MODEL_ATTEMPTS) throw error;
+          missingReplySwitched = true;
+          continue;
+        }
+        if (retryable) pending.push({ ...attempt, retries: attempt.retries + 1, retryAfterMs });
         failures.push(finalError instanceof AgentUpstreamHttpError && finalError.effortRejected
           ? finalError.detail
-          : `${provider.name}${modelDetail}：${agentProviderFailureDetail(finalError)}`);
-        // Never bypass Retry-After through an alias on the same channel when
-        // skipping a retry. A different channel may still be usable.
-        if (finalError instanceof AgentUpstreamHttpError && finalError.retryAfterMs !== undefined
-          && (finalError.retryAfterMs > AGENT_MAX_RETRY_AFTER_MS
-            || (finalError.effortRejected && finalError.retryAfterMs > 0))) deferredProviderChannels.add(provider.id);
-        const hasNextProvider = requestAttempt < AGENT_MAX_MODEL_ATTEMPTS
-          && providerAttempts.slice(index + 1).some(next => !deferredProviderChannels.has(next.provider.id));
-        if (!hasNextProvider || !canFallbackToNextAgentProvider(finalError)) {
+          : `${provider.name}：${agentProviderFailureDetail(finalError)}`);
+        if (requestAttempt >= AGENT_MAX_MODEL_ATTEMPTS || !pending.length || !canFallbackToNextAgentProvider(finalError)) {
           const lastFailure = failures[failures.length - 1] || '未知通道错误';
           throw new CloudAiError(
             'provider_request_failed',
             providerAttempts.length > 1
-              ? `Agent 渠道请求失败（已尝试 ${failures.length} 个渠道、${requestAttempt} 次请求）；末次错误：${lastFailure}`
+              ? `Agent 渠道请求失败（已尝试 ${requestAttempt} 次请求）；末次错误：${lastFailure}`
               : `Agent 渠道请求失败：${lastFailure}`,
             502,
             // Keep the public envelope stable. Diagnostics need the final
@@ -2264,7 +2323,8 @@ Existing profile: ${JSON.stringify(input.existingProfile ?? null)}`;
             : new Error('Task cancelled');
         }
         finalError = error;
-        if (retry >= 2 || !canRetrySingleAgentProvider(error)) break;
+        if (retry >= 2 || !canRetrySingleAgentProvider(error)
+          || routes.slice(routeIndex + 1).some(next => next.channel && next.channel.id !== provider.id)) break;
       }
     }
     if (value !== undefined) break;

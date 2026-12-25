@@ -3,7 +3,7 @@ import type { FastifyInstance } from 'fastify';
 import { Prisma } from '@prisma/client';
 import { env } from '../../config/env.js';
 import { hashCloudLicenseId, hashLicenseMachineId, LicenseVerificationError, verifySignedLicenseForMigration } from './license-verifier.js';
-import { canSignServerLicenses, signServerLicense } from './license-signer.js';
+import { canSignServerLicenses, compatibilityLicenseExpiration, signServerLicense } from './license-signer.js';
 import { sendVerificationEmail } from './mailer.js';
 import { AuthFlowError, createAccountSession, exchangeLicense } from './service.js';
 import { bindReferralOnRegistration, validateReferralCode } from '../membership/service.js';
@@ -31,16 +31,6 @@ function hashMatches(expected: string, actual: string) {
   return expectedBytes.length === actualBytes.length && timingSafeEqual(expectedBytes, actualBytes);
 }
 
-
-function compatibilityLicenseExpiration() {
-  const expiresAt = new Date();
-  // Legacy desktop clients still require a signed expiration field. Keep this
-  // compatibility shim far beyond any normal account lifetime; new clients use
-  // the nullable account session and membership expiry instead.
-  expiresAt.setUTCDate(expiresAt.getUTCDate() + 36500);
-  expiresAt.setUTCHours(23, 59, 59, 999);
-  return expiresAt;
-}
 
 function latestFutureExpiration(
   now: Date,
@@ -181,7 +171,9 @@ export async function verifyEmailCode(app: FastifyInstance, input: VerifyEmailIn
       const legacyLicense = presented ? await transaction.license.findUnique({
         where: { codeHash: presented.codeHash }, include: { user: true },
       }) : null;
-      const legacy = legacyLicense?.user.email || legacyLicense?.status === 'REVOKED' ? null : presented;
+      // A company-created account has no email, but already has an owner.
+      const legacy = legacyLicense?.user.email || legacyLicense?.status === 'REVOKED'
+        || legacyLicense?.id.startsWith('entdev_') ? null : presented;
       let user = emailUser ?? (legacy ? legacyLicense?.user : null) ?? null;
       const isNewAccount = !user;
 

@@ -7,6 +7,14 @@ import {
 import { env } from '../../config/env.js';
 
 const productName = 'Inspiration Drawer';
+
+// Desktop receipts still require a date even for accounts without an expiry.
+export function compatibilityLicenseExpiration() {
+  const expiresAt = new Date();
+  expiresAt.setUTCDate(expiresAt.getUTCDate() + 36500);
+  expiresAt.setUTCHours(23, 59, 59, 999);
+  return expiresAt;
+}
 const ed25519Pkcs8Prefix = Buffer.from('302e020100300506032b657004220420', 'hex');
 
 type ServerLicenseInput = {

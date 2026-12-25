@@ -8,6 +8,7 @@ import { authRoutes } from './modules/auth/routes.js';
 import { healthRoutes } from './modules/health/routes.js';
 import { accountRoutes } from './modules/users/routes.js';
 import { walletRoutes } from './modules/wallets/routes.js';
+import { enterpriseRoutes } from './modules/enterprise/routes.js';
 import { adminRoutes } from './modules/admin/routes.js';
 import { aiRoutes } from './modules/ai/routes.js';
 import { webSearchRoutes } from './modules/ai/web-search.js';
@@ -105,6 +106,7 @@ export async function buildApp() {
       await v1.register(authRoutes, { prefix: '/auth' });
       await v1.register(accountRoutes);
       await v1.register(walletRoutes, { prefix: '/wallet' });
+      await v1.register(enterpriseRoutes, { prefix: '/enterprise' });
       await v1.register(aiRoutes, { prefix: '/ai' });
       await v1.register(webSearchRoutes, { prefix: '/web' });
       await v1.register(inspirationSpaceRoutes, { prefix: '/inspiration-space' });

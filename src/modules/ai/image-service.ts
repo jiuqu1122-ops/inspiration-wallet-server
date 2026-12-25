@@ -1,3 +1,4 @@
+import { billingAccount, selectedMember } from '../enterprise/billing.js';
 import { observeTime, perf, registerImageGauges } from '../../lib/performance-metrics.js';
 // MODEL_CATALOG_STABILITY_PATCH_V1
 import { configuredCatalogFallback } from './configured-catalog-fallback.js';
@@ -7,7 +8,7 @@ import {
   retryImageRead, imageExplicitTaskId, imagePollDelayMs, imageRetryAfterMs, withoutImageControlFields,
   parseImageRetryAfter, withImagePollHint, imageTaskStopPollingReason,
   ImageTaskRecoveryRequiredError, ImageTaskTerminalFailureError,
-  isTransientImageTransferError,
+  isTransientImageTransferError, isTransientImageReadError, exhaustedImageReads, imageLookupMiss, imageTaskPending, IMAGE_READ_ATTEMPTS,
   pollAcceptedImageTask, type ImageTaskSnapshot,
 } from './image-task-retry.js';
 import { buildFailureDiagnostic, imageProviderFailureCode, readFailureDiagnostic, type FailureDiagnostic } from './failure-diagnostic.js';
@@ -27,7 +28,7 @@ import { env } from '../../config/env.js';
 import { decryptProviderSecrets, type ProviderSecrets } from '../../lib/provider-secrets.js';
 import { metasoMiniMaxDispatcher } from '../providers/metaso-transport.js';
 import { assertPublicProviderUrl, isMetasoMiniMax, minimaxH3EndpointPath, minimaxH3StatusPath, providerEndpoint } from '../providers/url.js';
-import { CloudAiError } from './service.js';
+import { canRetrySingleAgentProvider, CloudAiError } from './service.js';
 import {
   aiPricingModelToken as imageModelToken,
   calculateVideoRequestCredits,
@@ -687,11 +688,6 @@ export function providerCanServeImageAlongsideAgent(
     || !provider.capabilities.includes('LLM');
 }
 
-function isRetryableNewApiTaskPollError(error: unknown) {
-  return error instanceof UpstreamImageError
-    && (error.status === 0 || error.status === 429 || error.status >= 500);
-}
-
 export class AmbiguousImageTaskSubmissionError extends Error {
   readonly code = 'AMBIGUOUS_SUBMIT';
 
@@ -703,21 +699,6 @@ export class AmbiguousImageTaskSubmissionError extends Error {
     super(message, options);
     this.name = 'AmbiguousImageTaskSubmissionError';
   }
-}
-
-function isUselgResultNotReadyStatus(status: number) {
-  return status === 0
-    || status === 202
-    || [404, 408, 409, 425, 429].includes(status)
-    || status >= 500;
-}
-
-function isUselgPendingTaskState(state: string) {
-  return /^(?:pending|processing|dispatching|queued|queue|running|in_progress|waiting)$/.test(state);
-}
-
-function isUselgResultNotReadyError(error: unknown) {
-  return error instanceof UpstreamImageError && isUselgResultNotReadyStatus(error.status);
 }
 
 async function selectImageProviders(
@@ -761,13 +742,27 @@ async function selectImageProviders(
 }
 
 export function isImageProviderFailoverStatus(status: number) {
-  return status >= 500 && status <= 599;
+  return [401, 402, 403, 404, 405, 408, 425, 429].includes(status) || status >= 500 && status <= 599;
 }
 
-export function isTabletImageProviderFailoverStatus(status: number) {
-  return status === 0
-    || [401, 403, 404, 408, 409, 425, 429].includes(status)
-    || isImageProviderFailoverStatus(status);
+export const isTabletImageProviderFailoverStatus = isImageProviderFailoverStatus;
+
+function imageConnectionFailedBeforeSubmit(error: unknown) {
+  return error instanceof UpstreamImageError && error.status === 0 && canRetrySingleAgentProvider(error.cause);
+}
+
+function imageProviderCanFailOver(error: unknown) {
+  const eligible = error instanceof ImageTaskRecoveryRequiredError ? exhaustedImageReads(error)
+    : error instanceof ImageTaskTerminalFailureError ? ['failed', 'failure', 'error'].includes(error.taskState)
+    : error instanceof UpstreamImageError && (isImageProviderFailoverStatus(error.status) || imageConnectionFailedBeforeSubmit(error));
+  if (!eligible) return false;
+  const diagnostic = buildFailureDiagnostic(error, { stage: 'image_generation' });
+  if (['PROVIDER_CONTENT_REJECTED', 'PROVIDER_PROMPT_TOO_LONG', 'PROVIDER_IMAGE_URL_BLOCKED'].includes(diagnostic.code)) return false;
+  const cause = error instanceof Error ? error.cause : undefined;
+  const response = error instanceof UpstreamImageError ? error.responseValue : undefined;
+  const message = [error instanceof Error ? error.message : '', cause instanceof Error ? cause.message : '',
+    getFailure(response)].join(' ');
+  return !/content[_ ]policy|moderation|safety[_ ]system|sensitive content|安全审核|敏感内容|违规内容|审核不通过/i.test(message);
 }
 
 export function chooseProviderForCapability<T extends Pick<AiProviderChannel, 'capabilities'>>(
@@ -939,6 +934,7 @@ export function parseProviderValue(text: string): unknown {
 
 function isAmbiguousImageTaskSubmitError(error: unknown): error is UpstreamImageError {
   return error instanceof UpstreamImageError
+    && !imageConnectionFailedBeforeSubmit(error)
     && (error.status === 0 || [502, 503, 504].includes(error.status));
 }
 
@@ -1836,6 +1832,7 @@ export async function generateBigmodelBananaImages(
       const recovered = error instanceof UpstreamImageError
         ? selectBigmodelImages(error.responseValue, input.inputImages, 1)
         : [];
+      if (!recovered.length && images.length) break;
       if (!recovered.length) throw error;
       images.push(...recovered);
       continue;
@@ -1843,7 +1840,7 @@ export async function generateBigmodelBananaImages(
     images.push(...selectBigmodelImages(value, input.inputImages, 1));
   }
   const unique = Array.from(new Set(images)).slice(0, input.count);
-  if (!unique.length) throw new Error('Bigmodel Banana Pro 没有返回图片数据');
+  if (!unique.length) throw new UpstreamImageError(502, 'Bigmodel Banana Pro 没有返回图片数据');
   return unique;
 }
 
@@ -1999,6 +1996,7 @@ async function generateGeminiImageConfigImages(
           hasResultUrl: false,
         });
       }
+      if (!recovered.length && images.length) break;
       if (!recovered.length) throw error;
       images.push(...recovered);
       continue;
@@ -2028,14 +2026,15 @@ async function generateGeminiImageConfigImages(
         hasResultUrl: Boolean(nestedStringByKeys(value, new Set(['result_url']))),
       });
     }
-    images.push(...(
-      resolvePendingResponse
-        ? await resolvePendingResponse(value)
-        : immediate
-    ));
+    try {
+      images.push(...(resolvePendingResponse ? await resolvePendingResponse(value) : immediate));
+    } catch (error) {
+      if (images.length) break;
+      throw error;
+    }
   }
   const unique = Array.from(new Set(images)).slice(0, input.count);
-  if (!unique.length) throw new Error(`${label} 没有返回图片数据`);
+  if (!unique.length) throw new UpstreamImageError(502, `${label} 没有返回图片数据`);
   return unique;
 }
 
@@ -2206,7 +2205,7 @@ export async function providerImageContentRequest(
     return await bounded(createImageResultFromResponse(response));
   } catch (error) {
     if (error instanceof UpstreamImageError) throw error;
-    throw new UpstreamImageError(0, error instanceof Error ? error.message : String(error));
+    throw new UpstreamImageError(0, error instanceof Error ? error.message : String(error), undefined, { cause: error });
   } finally {
     clearTimeout(timeout);
   }
@@ -2928,6 +2927,26 @@ export function summarizeUselgImageStatus(
   return summary;
 }
 
+// Older protocols have their own status/result decoding. Keep the same
+// bounded read policy as the configurable task adapter on all of them.
+function legacyImageTaskReads(taskId: string, statusUrl: string, resultUrl = '') {
+  const identity = { taskId, statusUrl, resultUrl };
+  let misses = 0;
+  return {
+    identity,
+    pending() { misses = 0; },
+    missing(stage: 'status' | 'result', cause?: unknown) {
+      if (++misses >= IMAGE_READ_ATTEMPTS) {
+        throw new ImageTaskRecoveryRequiredError(identity, stage,
+          stage === 'status' ? 'read_budget_exhausted' : 'result_not_ready', cause, misses);
+      }
+    },
+    expired(cause?: unknown) {
+      return new ImageTaskRecoveryRequiredError(identity, 'status', 'task_wait_exhausted', cause, misses);
+    },
+  };
+}
+
 export async function resolveUselgImageResponse(
   provider: AiProviderChannel,
   secrets: ProviderSecrets,
@@ -3003,7 +3022,7 @@ export async function resolveUselgImageResponse(
     return complete(initialAssets.images, initialAssets.sourceType);
   }
   if (immediate.length) return complete(immediate, 'immediate');
-  if (!taskId) throw new Error('uselg 没有返回图片数据或 task_id');
+  if (!taskId) throw new UpstreamImageError(502, 'uselg 没有返回图片数据或 task_id', started);
 
   let statusUrl = normalizeUselgImageStatusUrl(
     provider,
@@ -3018,6 +3037,7 @@ export async function resolveUselgImageResponse(
     diagnosticContext?.resultAddressSource ?? 'upstream';
   let pollAfterMs = initialPollAfterMs;
   let retryAfterMs = initialRetryAfterMs;
+  const reads = legacyImageTaskReads(taskId, statusUrl, resultUrl);
   let lastStatus: unknown = started;
   let lastPollError: unknown = null;
   let attempt = 0;
@@ -3085,7 +3105,7 @@ export async function resolveUselgImageResponse(
             deadline,
             wait,
             timeoutMs: USELG_IMAGE_STATUS_POLL_TIMEOUT_MS,
-            maxAttempts: 5,
+            allowNotReady: true,
           },
         );
       lastPollError = null;
@@ -3103,7 +3123,7 @@ export async function resolveUselgImageResponse(
           hasResultUrl: false,
         });
       }
-      const retryable = isRetryableNewApiTaskPollError(error);
+      const retryable = isTransientImageReadError(error, true);
       if (diagnosticContext) {
         console.warn('[uselg_image_poll_failed]', {
           clientRequestId: diagnosticContext.clientRequestId,
@@ -3115,7 +3135,9 @@ export async function resolveUselgImageResponse(
         });
       }
       if (errorImages.length) return complete(errorImages, 'status');
-      if (!retryable) throw error;
+      if (!retryable) throw new ImageTaskRecoveryRequiredError(reads.identity, 'status', 'read_not_retryable', error);
+      reads.missing('status', error);
+      retryAfterMs = error instanceof UpstreamImageError ? (error as { retryAfterMs?: number }).retryAfterMs : undefined;
       lastPollError = error;
       continue;
     }
@@ -3126,6 +3148,9 @@ export async function resolveUselgImageResponse(
       count,
       pollDiagnosticScope,
     );
+    if (statusSummary.taskId && statusSummary.taskId !== taskId && (statusSummary.state || statusSummary.statusUrl)) {
+      throw new ImageTaskRecoveryRequiredError(reads.identity, 'status', 'task_identity_mismatch');
+    }
     if (statusSummary.statusUrl && statusSummary.statusUrl !== statusUrl) {
       statusAddressSource = 'upstream_updated';
       statusUrl = normalizeUselgImageStatusUrl(provider, statusSummary.statusUrl, taskId);
@@ -3134,6 +3159,7 @@ export async function resolveUselgImageResponse(
       resultAddressSource = 'upstream_updated';
       resultUrl = statusSummary.resultUrl;
     }
+    Object.assign(reads.identity, { statusUrl, resultUrl });
     pollAfterMs = statusSummary.pollAfterMs;
     retryAfterMs = statusSummary.retryAfterMs;
     const { images, state, assets } = statusSummary;
@@ -3175,16 +3201,18 @@ export async function resolveUselgImageResponse(
       return complete(images, sourceType);
     }
 
+    const stop = imageTaskStopPollingReason(lastStatus);
+    if (stop) throw new ImageTaskRecoveryRequiredError(reads.identity, 'status', stop);
+    if (imageLookupMiss(lastStatus)) { reads.missing('status'); continue; }
     const failure = getFailure(lastStatus);
-    if (failure) throw new UpstreamImageError(502, failure, lastStatus);
-    if (/^(?:failed|failure|error|cancelled|canceled|uncertain|client_disconnected)$/.test(state)) {
-      throw new UpstreamImageError(
-        502,
-        `uselg 图片任务失败（${state}）：${taskId}`,
-        lastStatus,
-      );
+    if (failure || /^(?:failed|failure|error|cancelled|canceled|rejected)$/.test(state)) {
+      throw new ImageTaskTerminalFailureError(taskId, state || 'failed', failure ? new Error(failure) : undefined);
     }
-    if (!/^(?:completed|complete|succeeded|success|finished|done)$/.test(state)) continue;
+    if (!/^(?:completed|complete|succeeded|success|finished|done)$/.test(state)) {
+      if (state) reads.pending();
+      else reads.missing('status');
+      continue;
+    }
 
     const resolvedAssets: string[] = [];
     let resolvedAssetSourceType: UselgImageResolveSourceType = 'signed_url';
@@ -3201,7 +3229,9 @@ export async function resolveUselgImageResponse(
           });
         }
         try {
-          const content = await providerImageContentRequest(provider, secrets, asset.value);
+          const content = await retryImageRead(timeout => providerImageContentRequest(provider, secrets, asset.value, timeout), {
+            identity: reads.identity, stage: 'asset', deadline, wait, allowNotReady: true,
+          });
           const assetImages = uniqueUselgImages(content, inputImages, count);
           if (diagnosticContext) {
             console.info('[uselg_image_asset_fetch_complete]', {
@@ -3239,7 +3269,6 @@ export async function resolveUselgImageResponse(
 
     // result_url may be present while the task is still queued or processing.
     // Probe it only after status reports success and provides no usable image.
-    let resultProbeNotReady = false;
     if (resultUrl) {
       const resultFetchStartedAt = Date.now();
       if (diagnosticContext) {
@@ -3250,7 +3279,6 @@ export async function resolveUselgImageResponse(
       }
       let resultDiagnosticScope: ImageResponseDiagnosticScope | undefined;
       try {
-        let resultResponseStatus = 0;
         resultDiagnosticScope = diagnosticContext
           ? startImageResponseDiagnostic({
             clientRequestId: diagnosticContext.clientRequestId,
@@ -3273,7 +3301,7 @@ export async function resolveUselgImageResponse(
               resultUrl,
               undefined,
               45_000,
-              status => { resultResponseStatus = status; },
+              undefined,
               scope,
             ),
           )).value
@@ -3281,7 +3309,7 @@ export async function resolveUselgImageResponse(
             resultUrl,
             undefined,
             45_000,
-            status => { resultResponseStatus = status; },
+            undefined,
           );
         const resultSummary = summarizeUselgImageStatus(
           result,
@@ -3298,9 +3326,15 @@ export async function resolveUselgImageResponse(
             hasImage: resultImages.length > 0,
           });
         }
+        if (resultSummary.taskId && resultSummary.taskId !== taskId && (resultSummary.state || resultSummary.statusUrl)) {
+          throw new ImageTaskRecoveryRequiredError(reads.identity, 'result', 'task_identity_mismatch');
+        }
         if (resultImages.length) return complete(resultImages, 'result_url');
-        resultProbeNotReady = isUselgResultNotReadyStatus(resultResponseStatus)
-          || isUselgPendingTaskState(resultSummary.state);
+        if (!imageLookupMiss(result) && /^(?:failed|failure|error|cancelled|canceled|rejected)$/.test(resultSummary.state)) {
+          throw new ImageTaskTerminalFailureError(taskId, resultSummary.state, new Error(getFailure(result)));
+        }
+        retryAfterMs = resultSummary.retryAfterMs ?? retryAfterMs;
+        if (imageTaskPending(resultSummary.state)) { reads.pending(); continue; }
       } catch (error) {
         const extractStartedAt = performance.now();
         const resultImages = imagesFromUpstreamError(error, inputImages, count);
@@ -3323,16 +3357,16 @@ export async function resolveUselgImageResponse(
           });
         }
         if (resultImages.length) return complete(resultImages, 'result_url');
-        resultProbeNotReady = isUselgResultNotReadyError(error);
+        if (error instanceof ImageTaskRecoveryRequiredError || error instanceof ImageTaskTerminalFailureError) throw error;
+        if (!isTransientImageReadError(error, true)) throw new ImageTaskRecoveryRequiredError(reads.identity, 'result', 'read_not_retryable', error);
+        retryAfterMs = (error as { retryAfterMs?: number }).retryAfterMs ?? retryAfterMs;
       }
     }
 
-    if (resultProbeNotReady) continue;
-    throw new Error(`uselg 图片任务已成功但没有返回可下载资产：${taskId}`);
+    reads.missing('result');
   }
 
-  const pollDetail = lastPollError instanceof Error ? `：${lastPollError.message}` : '';
-  throw new Error(`uselg 图片任务等待超时：${taskId}${pollDetail}`);
+  throw reads.expired(lastPollError);
 }
 
 function uniqueImageAdapterImages(value: unknown, inputImages: string[], count: number) {
@@ -3622,7 +3656,7 @@ export async function resolveImageAdapterResponse(
       return statusRequest(url, undefined, timeoutMs);
     },
     acquire: async (snapshot, timeoutMs) => {
-      if (/^(?:queued|pending|processing|running|in_progress|waiting)$/.test(snapshot.state)) return [];
+      if (imageTaskPending(snapshot.state)) return [];
       if (snapshot.images.length) return snapshot.images;
       const acquired: string[] = [];
       const acquisitionDeadline = Date.now() + timeoutMs;
@@ -3670,58 +3704,47 @@ export async function resolveNewApiImageResponse(
   const immediate = uniqueImages(started, inputImages, count);
   if (immediate.length) return immediate;
   const taskId = getTaskId(started);
-  if (!taskId) throw new Error('NewAPI 没有返回图片数据或 task_id');
+  if (!taskId) throw new UpstreamImageError(502, 'NewAPI 没有返回图片数据或 task_id', started);
 
   const deadline = Date.now() + IMAGE_GENERATION_TIMEOUT_MS;
-  let lastStatus: unknown = started;
-  let lastPollError: unknown = null;
-  while (Date.now() < deadline) {
-    await wait(NEW_API_IMAGE_TASK_POLL_INTERVAL_MS);
+  const reads = legacyImageTaskReads(taskId, `/v1/images/generations/${encodeURIComponent(taskId)}`,
+    `/v1/images/${encodeURIComponent(taskId)}/content`);
+  const read = (stage: 'status' | 'result') => retryImageRead(async timeout => {
     try {
-      lastStatus = await providerRequest(
-        provider,
-        secrets,
-        `/v1/images/generations/${encodeURIComponent(taskId)}`,
-        undefined,
-        45_000,
-      );
-      lastPollError = null;
+      return stage === 'status'
+        ? await providerRequest(provider, secrets, reads.identity.statusUrl, undefined, timeout)
+        : await providerImageContentRequest(provider, secrets, reads.identity.resultUrl, timeout);
     } catch (error) {
-      const errorImages = imagesFromUpstreamError(error, inputImages, count);
-      if (errorImages.length) return errorImages;
-      if (!isRetryableNewApiTaskPollError(error)) throw error;
-      lastPollError = error;
-      continue;
+      const images = imagesFromUpstreamError(error, inputImages, count);
+      if (images.length) return images;
+      throw error;
+    }
+  }, { identity: reads.identity, stage, deadline, wait, allowNotReady: true });
+  while (Date.now() + NEW_API_IMAGE_TASK_POLL_INTERVAL_MS < deadline) {
+    await wait(NEW_API_IMAGE_TASK_POLL_INTERVAL_MS);
+    const lastStatus = await read('status');
+    const state = newApiImageTaskState(lastStatus);
+    const receipt = imageExplicitTaskId(lastStatus);
+    if (receipt && receipt !== taskId && state) {
+      throw new ImageTaskRecoveryRequiredError(reads.identity, 'status', 'task_identity_mismatch');
     }
     const images = uniqueImages(lastStatus, inputImages, count);
     if (images.length) return images;
+    const stop = imageTaskStopPollingReason(lastStatus);
+    if (stop) throw new ImageTaskRecoveryRequiredError(reads.identity, 'status', stop);
+    if (imageLookupMiss(lastStatus)) { reads.missing('status'); continue; }
     const failure = getFailure(lastStatus);
-    if (failure) throw new Error(failure);
-    const state = newApiImageTaskState(lastStatus);
-    if (/^(?:failed|failure|error|cancelled|canceled)$/.test(state)) {
-      throw new Error(`NewAPI 图片任务失败：${taskId}`);
+    if (failure || /^(?:failed|failure|error|cancelled|canceled|rejected)$/.test(state)) {
+      throw new ImageTaskTerminalFailureError(taskId, state || 'failed', failure ? new Error(failure) : undefined);
     }
     if (/^(?:completed|complete|succeeded|success|finished|done)$/.test(state)) {
-      let content: unknown;
-      try {
-        content = await providerImageContentRequest(
-          provider,
-          secrets,
-          `/v1/images/${encodeURIComponent(taskId)}/content`,
-        );
-      } catch (error) {
-        const contentImages = imagesFromUpstreamError(error, inputImages, count);
-        if (contentImages.length) return contentImages;
-        throw error;
-      }
-      const contentImages = uniqueImages(content, inputImages, count);
+      const contentImages = uniqueImages(await read('result'), inputImages, count);
       if (contentImages.length) return contentImages;
-      throw new Error(`NewAPI 图片任务已完成但没有返回图片：${taskId}`);
-    }
+      reads.missing('result');
+    } else if (state) reads.pending();
+    else reads.missing('status');
   }
-  const failure = getFailure(lastStatus);
-  const pollDetail = lastPollError instanceof Error ? `：${lastPollError.message}` : '';
-  throw new Error(failure || `NewAPI 图片任务等待超时：${taskId}${pollDetail}`);
+  throw reads.expired();
 }
 
 type StagedNewApiEditImage = {
@@ -4582,7 +4605,7 @@ async function providerNewApiImageEditRequest(
     return withImagePollHint(parsed.value, response.headers.get('retry-after'));
   } catch (error) {
     if (error instanceof UpstreamImageError) throw error;
-    throw new UpstreamImageError(0, error instanceof Error ? error.message : String(error));
+    throw new UpstreamImageError(0, error instanceof Error ? error.message : String(error), undefined, { cause: error });
   } finally {
     clearTimeout(timeout);
     bodyStream.destroy();
@@ -5791,13 +5814,14 @@ export async function runXaisWorkerTask(
   const immediate = uniqueImages(started, input.inputImages, 1);
   if (immediate.length) return immediate[0]!;
   const startFailure = getFailure(started);
-  if (startFailure) throw new Error(startFailure);
+  if (startFailure) throw new UpstreamImageError(502, startFailure, started);
   const taskId = getTaskId(started);
   if (!taskId) {
-    throw new Error(`Xais 没有返回任务 ID：${JSON.stringify(started).slice(0, 240)}`);
+    throw new UpstreamImageError(502, 'Xais 没有返回任务 ID', started);
   }
   const deadline = Date.now() + IMAGE_GENERATION_TIMEOUT_MS;
   let lastTransientError: unknown = null;
+  const reads = legacyImageTaskReads(taskId, `/xais/workerTaskWait?json=1&id=${encodeURIComponent(taskId)}`);
   let pollAttempt = 0;
   while (Date.now() < deadline) {
     if (pollAttempt > 0) await delay(XAIS_IMAGE_TASK_POLL_INTERVAL_MS);
@@ -5807,18 +5831,18 @@ export async function runXaisWorkerTask(
       waited = await providerRequest(
         provider,
         secrets,
-        `/xais/workerTaskWait?json=1&id=${encodeURIComponent(taskId)}`,
+        reads.identity.statusUrl,
         undefined,
         XAIS_IMAGE_TASK_POLL_REQUEST_TIMEOUT_MS,
       );
       lastTransientError = null;
     } catch (error) {
-      if (!isRetryableXaisPollError(error)) throw error;
+      if (!isRetryableXaisPollError(error) && !isTransientImageReadError(error, true)) throw error;
       lastTransientError = error;
     }
-    if (waited !== null) {
+    if (waited !== null && !imageLookupMiss(waited)) {
       const failure = getFailure(waited);
-      if (failure) throw new Error(failure);
+      if (failure) throw new ImageTaskTerminalFailureError(taskId, newApiImageTaskState(waited) || 'failed', new Error(failure));
       const images = uniqueImages(waited, input.inputImages, 1);
       if (images.length) return images[0]!;
     }
@@ -5841,16 +5865,18 @@ export async function runXaisWorkerTask(
         const isTaskIdProbe = attachment === taskId;
         const isAuthorizationFailure = error instanceof UpstreamImageError
           && (error.status === 401 || error.status === 403);
-        if (isAuthorizationFailure || (!isTaskIdProbe && !isRetryableXaisPollError(error))) throw error;
+        if (isAuthorizationFailure || (!isTaskIdProbe && !isRetryableXaisPollError(error) && !isTransientImageReadError(error, true))) throw error;
         lastTransientError = error;
         continue;
       }
       const resolvedImages = uniqueImages(resolved, input.inputImages, 1);
       if (resolvedImages.length) return resolvedImages[0]!;
     }
+    const state = newApiImageTaskState(waited);
+    if (!state || imageLookupMiss(waited) || /^(?:completed|complete|succeeded|success|finished|done)$/.test(state)) reads.missing('result', lastTransientError);
+    else reads.pending();
   }
-  const detail = lastTransientError instanceof Error ? `：${lastTransientError.message}` : '';
-  throw new Error(`XAIS 生图任务等待超时${detail}`);
+  throw reads.expired(lastTransientError);
 }
 
 async function generateXaisImages(
@@ -5866,7 +5892,11 @@ async function generateXaisImages(
   if (workerModel) {
     const results: string[] = [];
     for (let index = 0; index < input.count; index += 1) {
-      results.push(await runXaisWorkerTask(provider, secrets, input, preserveUpstreamModel));
+      try { results.push(await runXaisWorkerTask(provider, secrets, input, preserveUpstreamModel)); }
+      catch (error) {
+        if (results.length) break;
+        throw error;
+      }
     }
     return Array.from(new Set(results)).slice(0, input.count);
   }
@@ -5916,7 +5946,7 @@ async function reserveImageCredits(
     : fallbackUnitCredits!.toString();
   const reservation = await prisma.$transaction(async (transaction) => {
     let existing = await transaction.aiRequest.findUnique({
-      select: { id: true, status: true, result: true, pricingSnapshot: true },
+      select: { id: true, status: true, result: true, pricingSnapshot: true, billingMemberId: true },
       where: { userId_clientRequestId: { userId: input.userId, clientRequestId: input.clientRequestId } },
     });
     if (existing?.status === 'SUCCEEDED') {
@@ -5933,7 +5963,12 @@ async function reserveImageCredits(
     const reusableRequest = existing?.status === 'FAILED' && !operationReceipt
       ? existing
       : null;
+    const billingMemberId = selectedMember(input.userId);
+    const billing = billingAccount(transaction, input.userId, billingMemberId);
     if (reusableRequest) {
+      if ((reusableRequest.billingMemberId ?? null) !== billingMemberId) {
+        throw new CloudAiError('duplicate_request', '原请求的扣款账户不同，请新建请求。', 409);
+      }
       const claimedRetry = await transaction.aiRequest.updateMany({
         where: { id: reusableRequest.id, userId: input.userId, capability: 'IMAGE', status: 'FAILED' },
         data: { status: 'RESERVED' },
@@ -5942,7 +5977,7 @@ async function reserveImageCredits(
       existing = null;
     }
     if (existing) throw new CloudAiError('duplicate_request', '该生图请求已经提交过', 409);
-    const membershipQuota = pricingSnapshot
+    const membershipQuota = !billingMemberId && pricingSnapshot
       ? await reserveMembershipQuota(transaction, {
         userId: input.userId,
         snapshot: pricingSnapshot,
@@ -5961,12 +5996,9 @@ async function reserveImageCredits(
       ).totalCredits
       : fallbackEstimated!;
     const estimatedCredits = creditDecimal(estimated);
-    const updated = await transaction.wallet.updateMany({
-      where: { userId: input.userId, availableCredits: { gte: estimatedCredits } },
-      data: { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } },
-    });
+    const updated = await billing.debit(estimatedCredits, { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } }, true);
     if (updated.count !== 1) throw new CloudAiError('insufficient_credits', '授权钱包余额不足', 402);
-    const wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
+    const wallet = await billing.balance();
     if (reusableRequest) {
       const request = await transaction.aiRequest.update({
         select: { id: true },
@@ -5987,7 +6019,7 @@ async function reserveImageCredits(
           completedAt: null,
         },
       });
-      await transaction.walletLedger.create({
+      await billing.record({
         data: {
           userId: input.userId,
           requestId: request.id,
@@ -6004,6 +6036,7 @@ async function reserveImageCredits(
       data: {
         userId: input.userId,
         clientRequestId: input.clientRequestId,
+        billingMemberId,
         capability: 'IMAGE',
         logicalModel: canonicalModelKey ?? input.model,
         ...(reservationSnapshot ? {
@@ -6016,7 +6049,7 @@ async function reserveImageCredits(
         estimatedCredits,
       },
     });
-    await transaction.walletLedger.create({
+    await billing.record({
       data: {
         userId: input.userId,
         requestId: request.id,
@@ -6098,10 +6131,12 @@ async function settleImageCredits(
   let settledCredits = creditDecimal(0);
   await prisma.$transaction(async (transaction) => {
     const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
-      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true } });
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true, billingMemberId: true } });
     if (!request
       || request.userId !== input.userId
-      || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
+      || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) {
+      throw new CloudAiError('image_request_not_active', '该生图请求已结束', 409);
+    }
     const quota = membershipQuotaFromPricingSnapshot(request.pricingSnapshot);
     const actualUnits = membershipQuotaSettlementUnits('IMAGE_COUNT', fullBreakdown);
     const freeUnits = await settleMembershipQuota(
@@ -6128,7 +6163,7 @@ async function settleImageCredits(
         completedAt: new Date(),
       },
     });
-    if (claimed.count !== 1) return;
+    if (claimed.count !== 1) throw new CloudAiError('image_request_not_active', '该生图请求已结束', 409);
     settledCredits = chargedCredits;
     if (billingSnapshot && catalogDelegateAvailable(prisma)) {
       await transaction.aiBillingSettlement.create({
@@ -6142,15 +6177,13 @@ async function settleImageCredits(
         },
       });
     }
-    const wallet = await transaction.wallet.update({
-      where: { userId: input.userId },
-      data: {
+    const billing = billingAccount(transaction, input.userId, request.billingMemberId);
+    const wallet = await billing.change({
         reservedCredits: { decrement: estimatedCredits },
         ...(refundCredits.gt(0) ? { availableCredits: { increment: refundCredits } } : {}),
         lifetimeConsumed: { increment: chargedCredits },
-      },
-    });
-    await transaction.walletLedger.create({
+      });
+    await billing.record({
       data: {
         userId: input.userId,
         requestId,
@@ -6161,7 +6194,7 @@ async function settleImageCredits(
       },
     });
     if (refundCredits.gt(0)) {
-      await transaction.walletLedger.create({
+      await billing.record({
         data: {
           userId: input.userId,
           requestId,
@@ -6186,7 +6219,7 @@ async function releaseImageCredits(
   const estimatedCredits = creditDecimal(estimated);
   await prisma.$transaction(async (transaction) => {
     const request = await transaction.aiRequest.findUnique({ where: { id: requestId },
-      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true } });
+      select: { userId: true, status: true, pricingSnapshot: true, estimatedCredits: true, billingMemberId: true } });
     if (!request || request.userId !== input.userId || (request.status !== 'RESERVED' && request.status !== 'PROCESSING')) return;
     await releaseMembershipQuota(transaction, request.pricingSnapshot);
     const claimed = await transaction.aiRequest.updateMany({
@@ -6197,11 +6230,9 @@ async function releaseImageCredits(
       },
     });
     if (claimed.count !== 1) return;
-    const wallet = await transaction.wallet.update({
-      where: { userId: input.userId },
-      data: { availableCredits: { increment: estimatedCredits }, reservedCredits: { decrement: estimatedCredits } },
-    });
-    await transaction.walletLedger.create({
+    const billing = billingAccount(transaction, input.userId, request.billingMemberId);
+    const wallet = await billing.change({ availableCredits: { increment: estimatedCredits }, reservedCredits: { decrement: estimatedCredits } });
+    await billing.record({
       data: {
         userId: input.userId,
         requestId,
@@ -7033,8 +7064,15 @@ async function generateImagesFromProvider(
   };
   const providerImages: string[] = [];
   for (const input of splitTabletImageProviderInputs(effectiveInput)) {
-    providerImages.push(...await generateBatch(input));
+    try {
+      providerImages.push(...await generateBatch(input));
+    } catch (error) {
+      if (!providerImages.length) throw error;
+      // A completed sub-batch must never be regenerated by switching channels.
+      break;
+    }
   }
+  if (!providerImages.length) throw new UpstreamImageError(502, '渠道没有返回图片数据');
   const upstreamCompletedAt = Date.now();
   const boundedProviderImages = boundProviderImageResults(providerImages, imageResultLimit(effectiveInput.imageCapabilities, effectiveInput.count));
   const persistenceContext: ImageResultPersistenceContext = {
@@ -7340,6 +7378,7 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
   let activeEndpoint: string | null = null;
   let activeRouteId: string | null = primaryRoute?.id ?? null;
   let activeFallbackType = 'none';
+  let missingResultSwitched = false;
   try {
     for (let index = 0; index < providers.length; index += 1) {
       activeProvider = providers[index]!;
@@ -7519,15 +7558,9 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
           chargedCredits: charged,
         };
       } catch (error) {
-        // No accepted-task failure may trigger another generation POST.
-        if (error instanceof ImageTaskRecoveryRequiredError) throw error;
-        if (error instanceof ImageTaskTerminalFailureError) {
-          throw new UpstreamImageError(502, error.message, undefined, { cause: error });
-        }
-        // A missing HTTP status means the POST outcome is unknown. A returned
-        // 5xx is still the existing channel-failover signal and must not be
-        // turned into a hold before any task was accepted.
-        if (error instanceof UpstreamImageError && error.status === 0) {
+        // A lost POST without a receipt cannot be queried. A connection refused
+        // before dispatch, on the other hand, is safe to move immediately.
+        if (error instanceof UpstreamImageError && error.status === 0 && !imageConnectionFailedBeforeSubmit(error)) {
           throw new ImageTaskRecoveryRequiredError({ taskId: '', statusUrl: '', resultUrl: '' },
             'status', 'submission_outcome_unknown', error);
         }
@@ -7539,21 +7572,37 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
           }
           throw error;
         }
-        const nextProvider = providers[index + 1];
-        const canFailOver = validatedInput.clientPlatform === 'tablet'
-          ? isTabletImageProviderFailoverStatus(error instanceof UpstreamImageError ? error.status : -1)
-          : isImageProviderFailoverStatus(error instanceof UpstreamImageError ? error.status : -1);
-        if (!(error instanceof UpstreamImageError)
-          || !canFailOver
-          || !nextProvider) throw error;
+        const missingResult = error instanceof ImageTaskRecoveryRequiredError;
+        if (!imageProviderCanFailOver(error) || (missingResult && missingResultSwitched)) throw error;
+        // Keep the original price and submission contract. Skip incompatible
+        // routes without losing a later compatible channel.
+        const nextIndex = providers.findIndex((candidate, position) => {
+          if (position <= index) return false;
+          const route = compatibleCatalogRoutes.find(item => item.channelId === candidate.id);
+          if (!route || !['GENERIC_OPENAI_IMAGE', 'SEEDREAM_IMAGES_API'].includes(route.adapterKey ?? '')) return !primaryFileRoute;
+          const config = imageAdapterConfig(route.adapterConfig);
+          return !config.enableTaskOperations && (config.referenceSerializer === 'multipart_image_array') === primaryFileRoute;
+        });
+        const nextProvider = providers[nextIndex];
+        if (!nextProvider) throw error;
+        if (missingResult) missingResultSwitched = true;
         const nextRoute = compatibleCatalogRoutes.find(route => route.channelId === nextProvider.id);
-        // A normal-generation snapshot cannot fund an operation-priced route.
-        if (nextRoute?.adapterKey === 'GENERIC_OPENAI_IMAGE'
-          && imageAdapterConfig(nextRoute.adapterConfig).enableTaskOperations) throw error;
+        if (activeRoute || nextRoute) {
+          // Retire the old receipt before a new submission. A later recovery
+          // must only poll the currently active route, even after a crash.
+          const moved = await prisma.$transaction(transaction => transaction.aiRequest.updateMany({
+            where: { id: reservation.requestId, userId: input.userId, routeId: activeRouteId,
+              status: { in: ['RESERVED', 'PROCESSING'] } },
+            data: { result: Prisma.DbNull, routeId: nextRoute?.id ?? null },
+          }));
+          if (moved.count !== 1) throw new CloudAiError('image_request_not_active', '该生图请求已结束或渠道已变更', 409);
+        }
+        index = nextIndex - 1;
         console.warn('[image_provider_failover]', {
           clientRequestId: input.clientRequestId,
           model: input.model,
-          status: error.status,
+          status: error instanceof UpstreamImageError ? error.status : null,
+          ...(missingResult ? { stage: error.stage, reason: error.reason, readAttempts: error.readAttempts } : {}),
           fromProviderId: activeProvider.id,
           fromProvider: activeProvider.name,
           toProviderId: nextProvider.id,
@@ -7562,7 +7611,10 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
       }
     }
     throw new Error('全部生图渠道请求失败');
-  } catch (error) {
+  } catch (cause) {
+    if (cause instanceof CloudAiError && cause.code === 'image_request_not_active') throw cause;
+    const error = cause instanceof ImageTaskTerminalFailureError
+      ? new UpstreamImageError(502, cause.message, undefined, { cause }) : cause;
     if (error instanceof ImageTaskRecoveryRequiredError) {
       try { await retainImageRetryRecovery(prisma, input.userId, reservation.requestId, error, activeProvider.id); }
       catch (journalError) {
@@ -7570,7 +7622,7 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
       }
       console.warn('[image_task_recovery_required]', {
         clientRequestId: input.clientRequestId, taskId: error.identity.taskId,
-        stage: error.stage, reason: error.reason, newGenerationSubmitted: false, creditsReleased: false,
+        stage: error.stage, reason: error.reason, newGenerationSubmitted: activeFallbackType !== 'none', creditsReleased: false,
       });
       throw new CloudAiError(error.code, '图片结果待确认，已停止自动重发。请保留请求 ID 联系管理员恢复原任务。', 503);
     }
@@ -7614,7 +7666,7 @@ export async function executeWalletImageGeneration(prisma: PrismaClient, input: 
         status: error.status,
         requestStatus: 'PROCESSING',
         creditsReleased: false,
-        routeFailoverAttempted: false,
+        routeFailoverAttempted: activeFallbackType !== 'none',
       });
       throw new CloudAiError(
         error.code,
@@ -8348,11 +8400,14 @@ async function reserveVideo(
     ).toString();
   const estimatedCredits = creditDecimal(estimated);
   return prisma.$transaction(async transaction => {
+    const billingMemberId = selectedMember(input.userId);
+    const billing = billingAccount(transaction, input.userId, billingMemberId);
     // Insert the unique request first. A concurrent replay rolls back before
     // it can reserve credits or create an extra batch.
     const request = await transaction.aiRequest.create({ data: {
       userId: input.userId,
       clientRequestId: input.clientRequestId,
+      billingMemberId,
       capability: 'VIDEO',
       logicalModel: canonicalModelKey ?? input.model,
       ...(pricingSnapshot ? {
@@ -8371,13 +8426,10 @@ async function reserveVideo(
         nextPollAt: new Date(),
       })) },
     }, include: { videoTasks: { orderBy: { outputIndex: 'asc' } } } });
-    const updated = await transaction.wallet.updateMany({
-      where: { userId: input.userId, availableCredits: { gte: estimatedCredits } },
-      data: { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } },
-    });
+    const updated = await billing.debit(estimatedCredits, { availableCredits: { decrement: estimatedCredits }, reservedCredits: { increment: estimatedCredits } }, true);
     if (updated.count !== 1) throw new CloudAiError('insufficient_credits', '授权钱包余额不足', 402);
-    const wallet = await transaction.wallet.findUniqueOrThrow({ where: { userId: input.userId } });
-    await transaction.walletLedger.create({ data: {
+    const wallet = await billing.balance();
+    await billing.record({ data: {
       userId: input.userId, requestId: request.id, type: 'RESERVE', amount: estimatedCredits.negated(),
       balanceAfter: wallet.availableCredits, description: '视频请求预扣',
     } });

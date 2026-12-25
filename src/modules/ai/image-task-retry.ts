@@ -1,6 +1,7 @@
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
 
 /** Read-side image recovery. Never invokes a generation POST or wallet mutation. */
+export const IMAGE_READ_ATTEMPTS = 5;
 export type ImageReadStage = 'status' | 'result' | 'asset';
 export type ImageTaskIdentity = { taskId: string; statusUrl: string; resultUrl: string };
 export type ImageRetryEvent = {
@@ -15,13 +16,19 @@ export class ImageTaskRecoveryRequiredError extends Error {
     readonly stage: ImageReadStage,
     readonly reason: string,
     cause?: unknown,
+    readonly readAttempts = 0,
   ) {
     super('图片请求结果尚未确认；请勿重复提交生成。', { cause });
     this.name = 'ImageTaskRecoveryRequiredError';
   }
 }
 
-/** Deliberately NOT an UpstreamImageError: a failed task must not trigger POST failover. */
+/** The wallet alone may decide to move a generation to another channel. */
+export function exhaustedImageReads(error: ImageTaskRecoveryRequiredError) {
+  return error.readAttempts >= 2 && ['read_budget_exhausted', 'task_wait_exhausted',
+    'result_not_ready', 'retry_hint_exceeds_budget'].includes(error.reason);
+}
+
 export class ImageTaskTerminalFailureError extends Error {
   readonly code = 'IMAGE_TASK_FAILED';
   constructor(readonly taskId: string, readonly taskState: string, cause?: unknown) {
@@ -35,6 +42,22 @@ export class ImageTaskTerminalFailureError extends Error {
 function record(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown> : undefined;
+}
+
+export function imageTaskPending(state: unknown): boolean {
+  return typeof state === 'string' && /^(?:queued|queue|pending|processing|running|in_progress|dispatching|waiting)$/i.test(state.trim());
+}
+
+// Some task APIs encode a temporary lookup miss in a successful HTTP envelope.
+// Inspect only response controls, never the prompt, metadata or asset text.
+export function imageLookupMiss(value: unknown): boolean {
+  const row = record(value);
+  // A live task may also say "result not ready". Its status takes precedence.
+  if (!row || imageTaskPending(row.status ?? row.state)) return false;
+  const error = record(row.error);
+  return [row.code, row.status, row.state, error?.code, error?.message, row.error, row.message].some(field =>
+    field === 404 || typeof field === 'string' &&
+      /^(?:404|(?:task|job|result)[ _-](?:not[ _-](?:found|ready)|missing)|not[ _-]found|(?:任务|结果)(?:不存在|未找到)|未找到(?:任务|结果))$/i.test(field.trim()));
 }
 
 export function imageReadHttpStatus(error: unknown): number | null {
@@ -87,7 +110,7 @@ export function isTransientImageReadError(error: unknown, allowNotReady = false)
   if (error instanceof ImageTaskTerminalFailureError || error instanceof ImageTaskRecoveryRequiredError) return false;
   const status = imageReadHttpStatus(error);
   if (status !== null) {
-    return status === 0 || [408, 425, 429, 500, 502, 503, 504].includes(status)
+    return status === 0 || [408, 425, 429].includes(status) || status >= 500
       || (allowNotReady && [404, 409].includes(status));
   }
   const row = record(error);
@@ -111,12 +134,14 @@ export async function retryImageRead<T>(
   const now = options.now ?? Date.now;
   const wait = options.wait ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
   const random = options.random ?? Math.random;
-  const attempts = Math.max(1, Math.min(8, options.maxAttempts ?? 5));
+  const attempts = Math.max(1, Math.min(8, options.maxAttempts ?? IMAGE_READ_ATTEMPTS));
   let last: unknown;
+  let reads = 0;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     const remaining = options.deadline - now();
     if (remaining <= 0) break;
     try {
+      reads += 1;
       // The HTTP operation MUST apply this timeout to headers and body reads.
       return await operation(Math.max(1, Math.min(options.timeoutMs ?? 45_000, remaining)));
     } catch (error) {
@@ -132,14 +157,14 @@ export async function retryImageRead<T>(
         typeof hint === 'number' && Number.isSafeInteger(hint) && hint >= 0 ? hint : 0,
       );
       if (delayMs >= options.deadline - now()) {
-        throw new ImageTaskRecoveryRequiredError(options.identity, options.stage, 'retry_hint_exceeds_budget', error);
+        throw new ImageTaskRecoveryRequiredError(options.identity, options.stage, 'retry_hint_exceeds_budget', error, reads);
       }
       options.onRetry?.({ stage: options.stage, attempt, maxAttempts: attempts,
         delayMs, httpStatus: imageReadHttpStatus(error), reason: 'transient_read_error' });
       await wait(delayMs);
     }
   }
-  throw new ImageTaskRecoveryRequiredError(options.identity, options.stage, 'read_budget_exhausted', last);
+  throw new ImageTaskRecoveryRequiredError(options.identity, options.stage, 'read_budget_exhausted', last, reads);
 }
 
 /** Only task-envelope fields are inspected, never prompts, assets or arbitrary strings. */
@@ -194,7 +219,7 @@ export async function pollAcceptedImageTask(options: ImageTaskPollOptions): Prom
   };
   if (!identity.statusUrl && identity.taskId) identity.statusUrl = options.defaultStatusUrl?.(identity.taskId) ?? '';
   let completedAt: number | undefined;
-  let missingTaskCount = 0;
+  let missingResults = 0;
   const terminal = (state: string) => /^(?:failed|failure|error|cancelled|canceled|rejected)$/.test(state);
   const completed = (state: string) => /^(?:completed|complete|succeeded|success|finished|done)$/.test(state);
   const observe = (next: ImageTaskSnapshot) => {
@@ -225,6 +250,19 @@ export async function pollAcceptedImageTask(options: ImageTaskPollOptions): Prom
     if (completed(snapshot.state)) completedAt ??= now();
     options.onObserved?.(snapshot);
   };
+  const read = async (url: string, stage: 'status' | 'result', timeout: number) => {
+    const value = await options.read(url, stage, timeout);
+    if (imageLookupMiss(value) && !imageTaskStopPollingReason(value)) {
+      const next = options.summarize(value);
+      if (identity.taskId && next.taskId && next.taskId !== identity.taskId) {
+        throw new ImageTaskRecoveryRequiredError(identity, stage, 'task_identity_mismatch');
+      }
+      if (!next.images.length && !next.assets.length) {
+        throw Object.assign(new Error('Image task not found'), { status: 404, retryAfterMs: imageRetryAfterMs(value) });
+      }
+    }
+    return value;
+  };
   observe(snapshot);
   const effectiveDeadline = () => Math.min(options.deadline,
     completedAt === undefined ? Infinity : completedAt + (options.resultGraceMs ?? 60_000));
@@ -239,7 +277,7 @@ export async function pollAcceptedImageTask(options: ImageTaskPollOptions): Prom
   if (immediate.length) return immediate;
   const readCompletedResult = async (): Promise<string[]> => {
     if (!completed(snapshot.state) || !identity.resultUrl) return [];
-    const result = await retryImageRead(timeout => options.read(identity.resultUrl, 'result', timeout), {
+    const result = await retryImageRead(timeout => read(identity.resultUrl, 'result', timeout), {
       identity, stage: 'result', deadline: effectiveDeadline(), timeoutMs: 45_000,
       allowNotReady: true, wait, now, onRetry: options.onRetry,
     });
@@ -262,11 +300,11 @@ export async function pollAcceptedImageTask(options: ImageTaskPollOptions): Prom
     const delayMs = Math.max(snapshot.pollAfterMs || 2_000, snapshot.retryAfterMs ?? 0);
     if (delayMs >= effectiveDeadline() - now()) break;
     await wait(delayMs);
-    const value = await retryImageRead(timeout => options.read(identity.statusUrl, 'status', timeout), {
+    const value = await retryImageRead(timeout => read(identity.statusUrl, 'status', timeout), {
       identity, stage: 'status', deadline: effectiveDeadline(),
       timeoutMs: options.statusTimeoutMs ?? 45_000,
-      // Allow only a short replica-visibility grace after acceptance.
-      allowNotReady: missingTaskCount++ < 2,
+      // A receipt can also become temporarily invisible after a successful poll.
+      allowNotReady: true,
       wait, now, onRetry: options.onRetry,
     });
     const nextStatus = options.summarize(value);
@@ -278,10 +316,18 @@ export async function pollAcceptedImageTask(options: ImageTaskPollOptions): Prom
     const resultImages = await readCompletedResult();
     if (resultImages.length) return resultImages;
     if (snapshot.stopPollingReason) throw new ImageTaskRecoveryRequiredError(identity, 'status', snapshot.stopPollingReason);
-    // completed without readable assets is delivery-pending, not a generation failure.
+    // The result endpoint may still report processing after a completed
+    // status. Only consecutive misses, never live polls, count at expiry.
+    if (!snapshot.state || completed(snapshot.state)) {
+      missingResults += 1;
+      if (missingResults >= IMAGE_READ_ATTEMPTS) {
+        throw new ImageTaskRecoveryRequiredError(identity, 'result', 'result_not_ready', undefined, missingResults);
+      }
+    } else missingResults = 0;
   }
   throw new ImageTaskRecoveryRequiredError(identity, completedAt === undefined ? 'status' : 'result',
-    completedAt === undefined ? 'task_wait_exhausted' : 'result_not_ready');
+    completedAt === undefined ? 'task_wait_exhausted' : 'result_not_ready', undefined,
+    missingResults);
 }
 
 /** A non-mutating scrub before a legacy image collector scans arbitrary strings. */

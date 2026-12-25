@@ -5,8 +5,8 @@ import { PrismaClient } from '@prisma/client';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { aiRoutes } from '../src/modules/ai/routes.js';
-import { cancelUserAiTask, claimNextAiTask, cleanupCompletedAiTasks, createAiTask, failAiTask } from '../src/modules/ai/task-service.js';
-import { executeWalletAgentChat, reserveCredits, settleCredits } from '../src/modules/ai/service.js';
+import { cancelUserAiTask, claimNextAiTask, cleanupCompletedAiTasks, createAiTask, failAiTask, requeueFundedSettlements, sanitizeTaskError } from '../src/modules/ai/task-service.js';
+import { checkpointTaskCompletion, CloudAiError, executeWalletAgentChat, reserveCredits, settleCredits, SettlementCreditsRequired } from '../src/modules/ai/service.js';
 import { encryptProviderSecrets } from '../src/lib/provider-secrets.js';
 import { appendRunningTaskEvents, parseTaskEventCursor, readTaskEventPage } from '../src/modules/ai/task-events.js';
 import { MAX_TASK_EVENT_BYTES } from '../src/modules/ai/task-events.js';
@@ -48,9 +48,7 @@ async function runningTask(name: string) {
 const result = { choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }] };
 
 describe('durable Agent transport and billing', () => {
-  it('persists an upstream text delta before generation finishes and authorizes tools only after settlement', async () => {
-    const owner = 'real-stream-owner';
-    await prisma.user.create({ data: { id: owner, wallet: { create: { availableCredits: 100 } } } });
+  beforeAll(async () => {
     const provider = await prisma.aiProviderChannel.create({ data: { name: 'runtime-stream-provider', kind: 'OPENAI_COMPATIBLE',
       baseUrl: 'https://8.8.8.8', capabilities: ['LLM'], apiKeyLast4: 'test',
       encryptedSecrets: encryptProviderSecrets({ apiKey: 'test-key', headers: {} }) } });
@@ -61,7 +59,12 @@ describe('durable Agent transport and billing', () => {
     const price = await prisma.aiPriceVersion.create({ data: { canonicalModelId: model.id, version: 1,
       pricing: { billingType: 'request', creditsPerRequest: '3' } } });
     await prisma.aiModelPricing.create({ data: { canonicalModelId: model.id, currentVersionId: price.id } });
-    const payload = { model: model.canonicalModelKey, messages: [{ role: 'user', content: 'hello' }] };
+  });
+
+  it('persists an upstream text delta before generation finishes and authorizes tools only after settlement', async () => {
+    const owner = 'real-stream-owner';
+    await prisma.user.create({ data: { id: owner, wallet: { create: { availableCredits: 100 } } } });
+    const payload = { model: 'runtime-stream-test', messages: [{ role: 'user', content: 'hello' }] };
     const { task } = await createAiTask(prisma, owner, { type: 'agent_chat', protocolVersion: 2, requestId: 'real-stream-request', payload });
     const claimed = await claimNextAiTask(prisma, 'stream-worker');
     expect(claimed?.id).toBe(task.id);
@@ -100,6 +103,89 @@ describe('durable Agent transport and billing', () => {
         usage: { walletCharge: { credits: '3.000000' } } });
       expect((await readTaskEventPage(prisma, task.id, 0n)).at(-1)?.type).toBe('task.completed');
       expect(upstream).toHaveBeenCalledTimes(1);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('ends an empty-wallet request before contacting a paid provider', async () => {
+    const userId = 'empty-wallet';
+    await prisma.user.create({ data: { id: userId, wallet: { create: { availableCredits: 0 } } } });
+    const { task } = await createAiTask(prisma, userId, { type: 'agent_chat', protocolVersion: 2, requestId: 'empty-wallet-1',
+      payload: { model: 'runtime-stream-test', messages: [{ role: 'user', content: 'empty' }] } });
+    const claimed = await claimNextAiTask(prisma, 'empty-worker');
+    const upstream = vi.fn();
+    vi.stubGlobal('fetch', upstream);
+    try {
+      expect(await runClaimedModelTask(prisma, claimed!, { taskId: task.id, workerId: 'empty-worker',
+        attemptId: claimed!.attemptId!, leaseToken: claimed!.leaseToken! })).toBe('failed');
+      expect((await readTaskEventPage(prisma, task.id, 0n)).at(-1)).toMatchObject({
+        type: 'task.failed', payload: { error: { code: 'INSUFFICIENT_CREDITS', message: expect.stringContaining('充值') } },
+      });
+      expect(await prisma.aiRequest.count({ where: { userId } })).toBe(0);
+      expect(upstream).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('only translates an actual wallet rejection, not provider 402 text or a foreign error code', () => {
+    expect(sanitizeTaskError(new CloudAiError('insufficient_credits', '授权钱包余额不足', 402)))
+      .toMatchObject({ code: 'INSUFFICIENT_CREDITS', message: expect.stringContaining('请充值') });
+    expect(sanitizeTaskError(new CloudAiError('insufficient_credits', '授权钱包余额不足', 402), true).message).toContain('联系企业主');
+    expect(new SettlementCreditsRequired('1.00', true).message).toMatch(/联系企业主.*自动结算原请求/);
+    expect(sanitizeTaskError(new CloudAiError('provider_request_failed', 'HTTP 402 insufficient_credits', 502)).code).toBe('UPSTREAM_UNAVAILABLE');
+    expect(sanitizeTaskError(Object.assign(new Error('provider balance'), { code: 'insufficient_credits' })).code).toBe('TASK_FAILED');
+  });
+
+  it('ends streaming and polling on unpaid completion and settles the same receipt once after a sufficient top-up', async () => {
+    const { task, user, identity, requestId } = await runningTask('postpaid-chat');
+    await checkpointTaskCompletion(prisma, user.id, requestId, {
+      chargedCredits: '105', completionResult: result, attachWalletCharge: true, task: identity,
+    });
+    const upstream = vi.fn();
+    vi.stubGlobal('fetch', upstream);
+    const headers = { authorization: `Bearer ${user.id}` };
+    const url = `/v1/ai/tasks/${task.id}`;
+    try {
+      const resumed = { ...task, userId: user.id, resume: true as const, leaseToken: identity.leaseToken,
+        retryCount: 0, createdAt: new Date() };
+      expect(await runClaimedModelTask(prisma, resumed, identity)).toBe('failed');
+      expect((await app.inject({ method: 'GET', url, headers })).json()).toMatchObject({
+        status: 'failed', stage: 'awaiting_credits', error: { code: 'INSUFFICIENT_CREDITS_PENDING',
+          requiredCredits: '95.000000', message: expect.stringContaining('请勿重复提交') },
+      });
+      const stream = await app.inject({ method: 'GET', url: url + '/events', headers });
+      expect(stream.body).toContain('event: task.failed');
+      expect(stream.body).toContain('INSUFFICIENT_CREDITS_PENDING');
+      expect(await claimNextAiTask(prisma, 'busy-loop')).toBeNull();
+      expect(await requeueFundedSettlements(prisma)).toBe(0);
+      // There is a positive balance, but the pending settlement already
+      // exceeds it. Another paid chat must not create a second unpaid bill.
+      const { task: next } = await createAiTask(prisma, user.id, { type: 'agent_chat', protocolVersion: 2,
+        requestId: 'postpaid-chat-next', payload: { model: 'runtime-stream-test', messages: [{ role: 'user', content: 'next' }] } });
+      const blocked = await claimNextAiTask(prisma, 'next-worker');
+      expect(await runClaimedModelTask(prisma, blocked!, { taskId: next.id, workerId: 'next-worker',
+        attemptId: blocked!.attemptId!, leaseToken: blocked!.leaseToken! })).toBe('failed');
+      expect((await readTaskEventPage(prisma, next.id, 0n)).at(-1)?.payload).toMatchObject({ error: { code: 'INSUFFICIENT_CREDITS' } });
+      await cancelUserAiTask(prisma, user.id, task.id);
+      await cleanupCompletedAiTasks(prisma, new Date(1));
+      const pending = await prisma.aiTask.findUniqueOrThrow({ where: { id: task.id } });
+      expect(pending.completionCheckpoint).toMatchObject({ settlement: { completionResult: result } });
+      expect(await prisma.walletLedger.count({ where: { requestId, type: 'CHARGE' } })).toBe(0);
+      await prisma.wallet.update({ where: { userId: user.id }, data: { availableCredits: { increment: 5 } } });
+      expect(await requeueFundedSettlements(prisma)).toBe(1);
+      expect(await requeueFundedSettlements(prisma)).toBe(0);
+      await cancelUserAiTask(prisma, user.id, task.id);
+      await prisma.aiTask.update({ where: { id: task.id }, data: { heartbeatAt: new Date(0) } });
+      const recovered = await claimNextAiTask(prisma, 'funded-worker');
+      expect(recovered).toMatchObject({ resume: true, id: task.id });
+      expect(await runClaimedModelTask(prisma, recovered!, { taskId: task.id, workerId: 'funded-worker',
+        attemptId: recovered!.attemptId!, leaseToken: recovered!.leaseToken! })).toBe('completed');
+      expect(await runClaimedModelTask(prisma, resumed, identity)).toBe('completed');
+      const final = await app.inject({ method: 'GET', url: url + '/events', headers });
+      expect(final.body).toContain('event: task.completed');
+      expect(final.body).not.toContain('event: task.failed');
+      expect((await app.inject({ method: 'GET', url, headers })).json()).toMatchObject({ status: 'succeeded', result });
+      expect((await prisma.wallet.findUniqueOrThrow({ where: { userId: user.id } })).availableCredits.toString()).toBe('0');
+      expect(await prisma.walletLedger.count({ where: { requestId, type: 'CHARGE' } })).toBe(1);
+      expect(upstream).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
 

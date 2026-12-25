@@ -1,0 +1,213 @@
+import { Prisma, type PrismaClient } from '@prisma/client';
+import { hashEnterprisePassword } from '../auth/enterprise-password.js';
+import { creditDecimal, serializeCredit } from '../wallets/credit-amount.js';
+
+type Db = Prisma.TransactionClient;
+export class EnterpriseError extends Error {
+  constructor(message: string, readonly status = 409) { super(message); }
+}
+
+export const enterpriseSelect = {
+  enterprise: { select: { name: true } },
+  enterpriseMembers: {
+    select: { id: true, joinedAt: true, availableCredits: true, reservedCredits: true,
+      login: { select: { username: true } },
+      enterprise: { select: { name: true } } },
+    orderBy: { createdAt: 'asc' },
+  },
+} satisfies Prisma.UserSelect;
+
+export function summarizeEnterprise(user: Prisma.UserGetPayload<{ select: typeof enterpriseSelect }>, memberId?: string | null) {
+  if (!user.enterprise && !user.enterpriseMembers?.length) return undefined;
+  return {
+    owner: user.enterprise ?? null,
+    username: user.enterpriseMembers.find(m => m.login)?.login?.username,
+    selectedMemberId: memberId ?? null,
+    memberships: user.enterpriseMembers.map(m => ({
+      id: m.id, name: m.enterprise.name, joined: !!m.joinedAt,
+      availableCredits: serializeCredit(m.availableCredits), reservedCredits: serializeCredit(m.reservedCredits),
+    })),
+  };
+}
+
+export async function ownerPanel(db: Db, ownerId: string) {
+  const company = await db.enterprise.findUnique({ where: { ownerId }, select: {
+    name: true, seatLimit: true, owner: { select: { wallet: { select: { availableCredits: true } } } },
+    members: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: {
+      id: true, joinedAt: true, availableCredits: true, reservedCredits: true, lifetimeConsumed: true,
+      login: { select: { username: true } },
+      user: { select: { email: true, displayName: true } },
+    } },
+  } });
+  if (!company) return null;
+  return {
+    name: company.name, seatLimit: company.seatLimit, availableCredits: serializeCredit(company.owner.wallet?.availableCredits ?? 0),
+    members: company.members.map(m => ({
+      id: m.id, ...m.user, username: m.login?.username, joined: !!m.joinedAt, availableCredits: serializeCredit(m.availableCredits),
+      reservedCredits: serializeCredit(m.reservedCredits), consumedCredits: serializeCredit(m.lifetimeConsumed),
+      allocatedCredits: serializeCredit(m.availableCredits.plus(m.reservedCredits).plus(m.lifetimeConsumed)),
+    })),
+  };
+}
+
+export async function provisionEnterprise(db: Db, ownerId: string, name: string, seatLimit: number) {
+  const user = await db.user.findFirst({ where: { id: ownerId, status: 'ACTIVE', emailVerifiedAt: { not: null },
+    wallet: { isNot: null } }, select: { id: true } });
+  if (!user) throw new EnterpriseError('请先选择有效的已注册邮箱账号', 400);
+  await db.enterprise.upsert({ where: { ownerId }, create: { ownerId, name, seatLimit }, update: {} });
+  return ownerPanel(db, ownerId);
+}
+
+export async function inviteMember(prisma: PrismaClient, ownerId: string, email: string, admin: boolean) {
+  return prisma.$transaction(db => addMember(db, ownerId, email, admin));
+}
+
+const full = () => new EnterpriseError('子账号名额已满，请联系平台调整上限');
+
+async function lockCompany(db: Db, ownerId: string) {
+  // Admission, confirmation and limit changes serialize on the same company row.
+  const [company] = await db.$queryRaw<{ id: string; seatLimit: number }[]>`
+    SELECT id, "seatLimit" FROM "Enterprise" WHERE "ownerId" = ${ownerId} FOR UPDATE`;
+  if (!company) throw new EnterpriseError('仅企业主可以管理子账号', 403);
+  return company;
+}
+
+async function requireSeat(db: Db, company: { id: string; seatLimit: number }) {
+  if (await db.enterpriseMember.count({ where: { enterpriseId: company.id } }) >= company.seatLimit) throw full();
+}
+
+export async function createMember(prisma: PrismaClient, ownerId: string, input: {
+  username: string; password: string; displayName?: string | undefined;
+}) {
+  const company = await prisma.enterprise.findUnique({ where: { ownerId }, select: { id: true, seatLimit: true } });
+  if (!company) throw new EnterpriseError('仅企业主可以管理子账号', 403);
+  await requireSeat(prisma, company);
+  // Never hold the company lock while deriving the password hash.
+  const passwordHash = await hashEnterprisePassword(input.password);
+  try {
+    return await prisma.$transaction(async db => {
+      const locked = await lockCompany(db, ownerId);
+      await requireSeat(db, locked);
+      await db.enterpriseMember.create({
+        data: {
+          enterprise: { connect: { id: locked.id } }, joinedAt: new Date(),
+          user: { create: { displayName: input.displayName ?? input.username, entitlementFeatures: ['*'],
+            wallet: { create: {} } } },
+          login: { create: { username: input.username, passwordHash } },
+        },
+        select: { id: true },
+      });
+      return { ok: true };
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+      throw new EnterpriseError('该企业账号名已被使用，请更换账号名');
+    }
+    throw error;
+  }
+}
+
+async function addMember(db: Db, ownerId: string, email: string, admin: boolean) {
+  const company = await lockCompany(db, ownerId);
+  const user = await db.user.findFirst({ where: { email: email.trim().toLowerCase(), status: 'ACTIVE',
+    emailVerifiedAt: { not: null } }, select: { id: true } });
+  if (!user || user.id === ownerId) throw new EnterpriseError('请输入其他已注册并验证的邮箱', 400);
+  const key = { enterpriseId: company.id, userId: user.id };
+  const member = await db.enterpriseMember.findUnique({ where: { enterpriseId_userId: key } });
+  if (!member) {
+    await requireSeat(db, company);
+    await db.enterpriseMember.create({ data: { ...key, ...(admin ? { joinedAt: new Date(), addedByAdmin: true } : {}) } });
+  } else if (admin && !member.joinedAt) {
+    if (await db.enterpriseMember.count({ where: { enterpriseId: company.id, joinedAt: { not: null } } }) >= company.seatLimit) throw full();
+    await db.enterpriseMember.update({ where: { id: member.id }, data: { joinedAt: new Date(), addedByAdmin: true } });
+  } else {
+    throw new EnterpriseError(member.joinedAt ? '该账号已加入企业' : '已邀请该账号，请等待对方接受');
+  }
+  return { ok: true };
+}
+
+export async function answerInvitation(db: Db, userId: string, id: string, accept: boolean) {
+  const where = { id, userId, joinedAt: null };
+  if (accept) {
+    const [company] = await db.$queryRaw<{ id: string; seatLimit: number }[]>`
+       SELECT e.id, e."seatLimit" FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
+       WHERE m.id = ${id} AND m."userId" = ${userId} AND m."joinedAt" IS NULL FOR UPDATE OF e`;
+    if (!company) throw new EnterpriseError('邀请不存在或已处理', 404);
+    if (await db.enterpriseMember.count({ where: { enterpriseId: company.id, joinedAt: { not: null } } }) >= company.seatLimit) throw full();
+  }
+  const result = accept ? await db.enterpriseMember.updateMany({ where, data: { joinedAt: new Date() } })
+    : await db.enterpriseMember.deleteMany({ where });
+  if (!result.count) throw new EnterpriseError('邀请不存在或已处理', 404);
+  return { ok: true };
+}
+
+export async function switchBilling(db: Db, user: { sub: string; sessionId: string; licenseId?: string | undefined },
+  billingMemberId: string | null) {
+  const userId = user.sub;
+  if (billingMemberId && !await db.enterpriseMember.findFirst({ where: { id: billingMemberId, userId,
+    joinedAt: { not: null }, enterprise: { owner: { status: 'ACTIVE' } } }, select: { id: true } })) {
+    throw new EnterpriseError('没有该企业的额度使用权限', 403);
+  }
+  const result = user.licenseId
+    ? await db.license.updateMany({ where: { id: user.licenseId, userId, status: 'ACTIVE' }, data: { billingMemberId } })
+    : await db.authSession.updateMany({ where: { id: user.sessionId, userId, licenseId: null, revokedAt: null }, data: { billingMemberId } });
+  if (result.count !== 1) throw new EnterpriseError('账号已变化，请重新登录', 401);
+  return { ok: true };
+}
+
+export async function transferBudget(db: PrismaClient, ownerId: string, input: {
+  memberId: string; direction: 'allocate' | 'reclaim'; amount: string; operationId: string;
+}) {
+  const { memberId, direction } = input;
+  const amount = creditDecimal(input.amount);
+  if (!amount.isFinite() || !amount.gt(0)) throw new EnterpriseError('请输入大于零的积分', 400);
+  const signed = direction === 'allocate' ? amount : amount.negated();
+  const operationKey = ownerId + '/' + input.operationId;
+  return db.$transaction(async tx => {
+    // Lock the same wallet first in both directions, including duplicate submissions.
+    await tx.$queryRaw`SELECT "userId" FROM "Wallet" WHERE "userId" = ${ownerId} FOR UPDATE`;
+    const previous = await tx.enterpriseLedger.findUnique({ where: { operationKey } });
+    if (previous) {
+      if (previous.memberId !== memberId || !previous.amount.eq(signed)) throw new EnterpriseError('该操作已用于另一笔划拨');
+      return { ok: true };
+    }
+    const member = await tx.enterpriseMember.findFirst({ where: { id: memberId, enterprise: { ownerId },
+      joinedAt: { not: null } }, select: { login: { select: { username: true } }, user: { select: { email: true } } } });
+    if (!member) throw new EnterpriseError('只能调整本企业已加入的成员额度', 403);
+    const owner = await tx.wallet.updateMany({
+      where: { userId: ownerId, ...(direction === 'allocate' ? { availableCredits: { gte: amount } } : {}) },
+      data: { availableCredits: { decrement: signed } },
+    });
+    if (!owner.count) throw new EnterpriseError('企业主可用积分不足');
+    const changed = await tx.enterpriseMember.updateMany({
+      where: { id: memberId, ...(direction === 'reclaim' ? { availableCredits: { gte: amount } } : {}) },
+      data: { availableCredits: { increment: signed } },
+    });
+    if (!changed.count) throw new EnterpriseError('只能收回成员尚未使用且未预留的积分');
+    const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId: ownerId } });
+    const budget = await tx.enterpriseMember.findUniqueOrThrow({ where: { id: memberId } });
+    await tx.walletLedger.create({ data: { userId: ownerId, amount: signed.negated(), type: 'ADJUSTMENT',
+      balanceAfter: wallet.availableCredits, description: (direction === 'allocate' ? '分配企业额度给 ' : '收回企业额度自 ')
+        + (member.login?.username ?? member.user.email ?? memberId) } });
+    await tx.enterpriseLedger.create({ data: { memberId, amount: signed, type: 'ADJUSTMENT',
+      balanceAfter: budget.availableCredits, operationKey } });
+    return { ok: true };
+  });
+}
+
+export async function readEnterpriseLedger(db: Db, userId: string, memberId: string, cursor?: string) {
+  const member = await db.enterpriseMember.findFirst({ where: { id: memberId, joinedAt: { not: null },
+    OR: [{ userId }, { enterprise: { ownerId: userId } }] }, select: { id: true } });
+  if (!member) throw new EnterpriseError('无权查看此成员的积分明细', 403);
+  if (cursor && !await db.enterpriseLedger.findFirst({ where: { memberId, id: cursor }, select: { id: true } })) {
+    throw new EnterpriseError('分页位置无效', 400);
+  }
+  const rows = await db.enterpriseLedger.findMany({ where: { memberId },
+    ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}), take: 51, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    select: { id: true, type: true, amount: true, balanceAfter: true, createdAt: true,
+      request: { select: { capability: true, logicalModel: true } } },
+  });
+  return { items: rows.slice(0, 50).map(({ request, ...row }) => ({ ...row, model: request?.logicalModel,
+    capability: request?.capability, amount: serializeCredit(row.amount), balanceAfter: serializeCredit(row.balanceAfter) })),
+    nextCursor: rows.length > 50 ? rows[49]!.id : null };
+}

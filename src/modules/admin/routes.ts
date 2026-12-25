@@ -1,4 +1,5 @@
 import { usageDiagnosticsRoutes } from './usage-diagnostics-routes.js';
+import { enterpriseAdminRoutes } from '../enterprise/routes.js';
 import type { FastifyPluginAsync, FastifyReply } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -80,6 +81,7 @@ function invalid(reply: FastifyReply, message: string) {
 
 export const adminRoutes: FastifyPluginAsync = async (app) => {
   app.addHook('preHandler', app.authenticateAdmin);
+  await app.register(enterpriseAdminRoutes);
   await app.register(usageDiagnosticsRoutes);
 
   await app.register(providerAdminRoutes, { prefix: '/providers' });

@@ -148,7 +148,6 @@ describe('managed canonical route identity', () => {
     'rejected', 'preconnect', 'truncated', 'stream-reset', 'transport-reset', 'gateway-timeout', 'fallback-truncated',
   ] as const;
   it.each(chatScenarios)('keeps explicit Chat model A on model A routes and handles %s correctly', async (scenario) => {
-    // The wallet-wide retry budget now allows six confirmed preconnect attempts.
     // Compress only retry backoff; keep provider deadlines and error parsing real.
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const schedule = globalThis.setTimeout;
@@ -294,11 +293,9 @@ describe('managed canonical route identity', () => {
       messages: [{ role: 'user', content: 'hello' }],
     });
 
-    const succeeds = scenario === 'rejected';
+    const succeeds = ['rejected', 'preconnect', 'transport-reset', 'gateway-timeout'].includes(scenario);
     if (succeeds) {
       await expect(run).resolves.toMatchObject({ choices: expect.any(Array) });
-    } else if (scenario === 'preconnect') {
-      await expect(run).rejects.toMatchObject({ code: 'provider_request_failed' });
     } else {
       await expect(run).rejects.toMatchObject({ code: 'agent_upstream_result_unknown' });
       const publicError = await run.catch(sanitizeTaskError);
@@ -311,9 +308,7 @@ describe('managed canonical route identity', () => {
     expect(findLegacyProviders).not.toHaveBeenCalled();
     const primarySubmission = { url: 'https://1.1.1.1/v1/chat/completions', model: 'upstream-chat-a-primary' };
     const fallbackSubmission = { url: 'https://8.8.8.8/v1/chat/completions', model: 'upstream-chat-a-fallback' };
-    const expectedSubmissions = scenario === 'preconnect'
-      ? Array.from({ length: 6 }, () => primarySubmission)
-      : succeeds || scenario === 'fallback-truncated' ? [primarySubmission, fallbackSubmission] : [primarySubmission];
+    const expectedSubmissions = succeeds || scenario === 'fallback-truncated' ? [primarySubmission, fallbackSubmission] : [primarySubmission];
     expect(submissions).toEqual(expectedSubmissions);
     const chargeEntries = transaction.walletLedger.create.mock.calls.filter(([entry]) => (
       (entry as { data: { type: string } }).data.type === 'CHARGE'
@@ -327,7 +322,7 @@ describe('managed canonical route identity', () => {
     } : { status: 'FAILED', chargedCredits: creditDecimal(0) });
   });
 
-  it('ignores a stale model B hint and submits Image model A only to model A routes', async () => {
+  it.each([401, 402, 403, 404, 408, 429, 503])('ignores a stale model B hint and fails over Image A within its model on %i', async status => {
     const routeA1Provider = provider('image-a-1', 'https://1.0.0.1', 'MIKOTO', ['IMAGE_NANO_BANANA']);
     const routeA2Provider = provider('image-a-2', 'https://8.8.4.4', 'MIKOTO', ['IMAGE_NANO_BANANA']);
     const modelBProvider = provider('image-b-1', 'https://9.9.9.9', 'MIKOTO', ['IMAGE_NANO_BANANA']);
@@ -418,7 +413,7 @@ describe('managed canonical route identity', () => {
       submissions.push({ url, model: body.model ?? body.generationConfig?.model ?? '', body });
       if (url.startsWith(routeA1Provider.baseUrl)) {
         return new Response(JSON.stringify({ error: { message: 'primary route unavailable' } }), {
-          status: 503,
+          status,
           headers: { 'content-type': 'application/json' },
         });
       }

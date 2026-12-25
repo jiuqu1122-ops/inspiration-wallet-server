@@ -87,10 +87,115 @@ function fixture(legacyUselg = false) {
     aiProviderChannel: { findMany: legacyProviders },
     $transaction: vi.fn(async (operation: (tx: typeof transaction) => unknown) => operation(transaction)),
   } as unknown as PrismaClient;
-  return { prisma, transaction, legacyProviders, getRow: () => row, balances: () => ({ available: available.toString(), reserved: reserved.toString() }) };
+  return { prisma, model, transaction, legacyProviders, getRow: () => row, balances: () => ({ available: available.toString(), reserved: reserved.toString() }) };
 }
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+describe('automatic recovery across compatible image channels', () => {
+  const input = {
+    userId: 'owner', clientRequestId: 'one-request', model: 'image-2-5-fixture', prompt: 'fixture prompt',
+    inputImages: [], aspectRatio: '16:9', resolution: '2k', quality: 'max', outputFormat: 'jpg', count: 1,
+  } as const;
+  function simulate(legacy: boolean, scenario: string) {
+    const state = fixture(legacy);
+    const posts: string[] = [];
+    const bodies: Array<Record<string, unknown>> = [];
+    let reads = 0;
+    let resultReads = 0;
+    const timer = globalThis.setTimeout;
+    vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) =>
+      timer(callback, Number(delay) < 9_000 ? 1 : delay, ...args));
+    vi.spyOn(console, 'info').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const host = new URL(String(url)).hostname;
+      if (init?.method === 'POST') {
+        posts.push(host);
+        bodies.push(JSON.parse(String(init.body)));
+        if (host !== '1.1.1.1' && scenario !== 'both missing') return Response.json({ data: [{ b64_json: png }] });
+        if (scenario === 'refused') throw new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } });
+        return Response.json({ task_id: 'receipt-' + host, status: 'queued', poll_after_ms: 1000 });
+      }
+      if (String(url).endsWith('/result')) {
+        resultReads++;
+        if (scenario === 'result still processing') return Response.json({
+          task_id: 'receipt-' + host, status: 'processing', message: 'result not ready',
+          ...(resultReads === 6 ? { retry_after_ms: 1_000_000 } : {}),
+        });
+        return Response.json({}, { status: 404 });
+      }
+      reads++;
+      const task_id = 'receipt-' + host;
+      if (scenario === 'unknown id') return Response.json({ task_id, error: { code: 'task_not_found', message: 'task not found' } });
+      if (scenario === 'both missing' || scenario === 'missing') return Response.json({}, { status: 404 });
+      if (scenario === 'failed') return Response.json({ task_id, status: 'failed', error: 'server unavailable' });
+      if (scenario === 'policy') return Response.json({ task_id, status: 'failed', error: 'content_policy_violation' });
+      if (scenario === 'late' && reads === 4) return Response.json({ task_id, status: 'success', data: [{ b64_json: png }] });
+      if (scenario === 'queued') {
+        if (reads <= 7) return Response.json({ task_id, status: 'processing' });
+        return Response.json({ task_id, status: 'success', data: [{ b64_json: png }] });
+      }
+      if (scenario === 'queued at deadline') {
+        return Response.json(reads < 4 ? { task_id } : { task_id, status: 'queued', retry_after_ms: 1_000_000 });
+      }
+      return Response.json({ task_id, status: 'success',
+        ...(['result URL', 'result still processing'].includes(scenario) ? { result_url: '/result' } : {}) });
+    }));
+    const run = () => executeWalletImageGeneration(state.prisma, { ...input, inputImages: [] });
+    return { ...state, posts, bodies, reads: () => reads, resultReads: () => resultReads, run };
+  }
+
+  for (const legacy of [false, true]) {
+    it.each(['queued at deadline', 'result still processing'])(
+      `retains a live task without a second POST when %s (legacy ${legacy})`, async scenario => {
+        const state = simulate(legacy, scenario);
+        await expect(state.run()).rejects.toMatchObject({ code: 'IMAGE_TASK_RECOVERY_REQUIRED' });
+        expect(state.posts).toEqual(['1.1.1.1']);
+        expect(state.reads()).toBe(scenario === 'queued at deadline' ? 4 : 6);
+        expect(state.getRow()).toMatchObject({ status: 'PROCESSING', routeId: 'direct-route',
+          result: { tasks: [{ taskId: 'receipt-1.1.1.1' }], recovery: { providerId: 'direct-channel' } } });
+        expect(state.balances()).toEqual({ available: '75', reserved: '25' });
+        expect(state.transaction.aiBillingSettlement.create).not.toHaveBeenCalled();
+      });
+    it.each(['failed', 'missing', 'unknown id', 'empty', 'result URL', 'refused', 'late', 'queued'])(
+      `handles %s with one wallet charge (legacy ${legacy})`, async scenario => {
+        const state = simulate(legacy, scenario);
+        const stayed = ['late', 'queued'].includes(scenario);
+        const result = await state.run();
+        expect(result).toMatchObject({ chargedCredits: '25.000000', providerChannelId: stayed ? 'direct-channel' : 'fallback-channel' });
+        for (const body of state.bodies) expect(body).toMatchObject({ prompt: expect.stringContaining(input.prompt), model: 'gpt-image-2.5', quality: 'max' });
+        expect(state.posts).toEqual(stayed ? ['1.1.1.1'] : ['1.1.1.1', '2.2.2.2']);
+        if (scenario === 'result URL') expect(state.resultReads()).toBe(5);
+        else expect(state.reads()).toBe(({ late: 4, queued: 8, refused: 0, failed: 1 } as Record<string, number>)[scenario] ?? 5);
+        expect(state.getRow()).toMatchObject({ status: 'SUCCEEDED', routeId: stayed ? 'direct-route' : 'fallback-route' });
+        expect(state.balances()).toEqual({ available: '75', reserved: '0' });
+        expect((await state.run()).images).toEqual(result.images);
+        expect(state.posts).toHaveLength(stayed ? 1 : 2);
+        expect(state.transaction.aiBillingSettlement.create).toHaveBeenCalledOnce();
+        expect(state.transaction.walletLedger.create.mock.calls.map(([entry]) => entry.data.type)).toEqual(['RESERVE', 'CHARGE']);
+      });
+  }
+  it('retains only the replacement receipt when a second uncertain result would require a third generation', async () => {
+    const state = simulate(false, 'both missing');
+    const fallback = state.model.routes[1]!;
+    state.model.routes.push({ ...fallback, id: 'third', channelId: 'third', priority: 20,
+      channel: { ...fallback.channel, id: 'third', baseUrl: 'https://9.9.9.9' } });
+    await expect(state.run()).rejects.toMatchObject({ code: 'IMAGE_TASK_RECOVERY_REQUIRED' });
+    expect(state.posts).toEqual(['1.1.1.1', '2.2.2.2']);
+    expect(state.reads()).toBe(10);
+    expect(state.getRow()).toMatchObject({ status: 'PROCESSING', routeId: 'fallback-route',
+      result: { tasks: [{ taskId: 'receipt-2.2.2.2' }], recovery: { providerId: 'fallback-channel' } } });
+    expect(state.balances()).toEqual({ available: '75', reserved: '25' });
+    expect(state.transaction.aiBillingSettlement.create).not.toHaveBeenCalled();
+  });
+  it('does not route around content rejection', async () => {
+    const state = simulate(false, 'policy');
+    await expect(state.run()).rejects.toMatchObject({ code: 'provider_request_failed' });
+    expect(state.posts).toHaveLength(1);
+    expect(state.balances()).toEqual({ available: '100', reserved: '0' });
+  });
+});
 
 describe('wallet delivery of a direct final response on a generic TASK route', () => {
   it.each([false, true])('settles one POST without a task receipt (reference: %s)', async withReference => {

@@ -1,3 +1,4 @@
+import { billingAccount } from '../enterprise/billing.js';
 import type { PrismaClient } from '@prisma/client';
 import { toInputJson } from './pricing-center.js';
 import { jsonRecord } from './layer-canvas-config.js';
@@ -61,6 +62,7 @@ export async function recoverStaleAiRequests(
       capability: true,
       status: true,
       estimatedCredits: true,
+      billingMemberId: true,
       pricingSnapshot: true,
       clientRequestId: true,
       result: true,
@@ -120,14 +122,12 @@ export async function recoverStaleAiRequests(
         if (claimed.count !== 1) return false;
 
         await releaseMembershipQuota(transaction, candidate.pricingSnapshot);
-        const wallet = await transaction.wallet.update({
-          where: { userId: candidate.userId },
-          data: {
+        const billing = billingAccount(transaction, candidate.userId, candidate.billingMemberId);
+        const wallet = await billing.change({
             availableCredits: { increment: candidate.estimatedCredits },
             reservedCredits: { decrement: candidate.estimatedCredits },
-          },
-        });
-        await transaction.walletLedger.create({
+          });
+        await billing.record({
           data: {
             userId: candidate.userId,
             requestId: candidate.id,
