@@ -11,6 +11,7 @@ import {
   getAdminTodayUsage,
   getAdminUser,
   grantAdminCredits,
+  deductAdminCredits,
   listAdminUsers,
   provisionAdminLicense,
   updateAdminAuthorization,
@@ -46,6 +47,12 @@ const provisionSchema = z
     idempotencyKey: operationKeySchema,
   })
   .strict();
+
+const deductionSchema = z.object({
+  amount: z.string().regex(/^(0|[1-9]\d{0,15})(\.\d{1,6})?$/),
+  reason: z.string().trim().min(1).max(200),
+  operationId: z.string().uuid(),
+}).strict();
 
 const grantSchema = z
   .object({
@@ -269,6 +276,22 @@ const referralRuleSchema = z.object({
       }
     },
   );
+
+  app.post('/users/:userId/credits/deduct',
+    { config: { rateLimit: { max: 30, timeWindow: '1 minute' } } },
+    async (request, reply) => {
+      const params = userParamsSchema.safeParse(request.params);
+      const body = deductionSchema.safeParse(request.body);
+      if (!params.success || !body.success) return invalid(reply, '请核对扣减金额和扣减原因');
+      try {
+        return await deductAdminCredits(app.prisma, { userId: params.data.userId, ...body.data });
+      } catch (error) {
+        if (error instanceof AdminServiceError) {
+          return reply.code(error.statusCode).send({ error: error.code, message: error.message });
+        }
+        throw error;
+      }
+    });
 
   app.post(
     '/users/:userId/credits/grant',

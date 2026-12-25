@@ -77,6 +77,7 @@ enum AiTaskStatus {
 enum AdminOperationType {
   PROVISION_LICENSE
   GRANT_CREDITS
+  DEDUCT_CREDITS
   CREATE_PROVIDER
   UPDATE_PROVIDER
   DELETE_PROVIDER
@@ -314,6 +315,7 @@ model Enterprise {
   ownerId   String @unique
   seatLimit Int
   revokedAt DateTime?
+  expiresAt DateTime?
   name      String
   createdAt DateTime @default(now())
   owner     User @relation(fields: [ownerId], references: [id], onDelete: Restrict)

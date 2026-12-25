@@ -7,6 +7,8 @@ import { answerInvitation, createMember, EnterpriseError, inviteMember, ownerPan
 const id = z.string().min(1).max(128);
 const email = z.string().trim().email().max(254);
 const seatLimit = z.number().int().min(0).max(2_147_483_647);
+const expiresAt = z.string().datetime({ offset: true }).transform(value => new Date(value))
+  .refine(date => Number.isFinite(date.getTime())).nullable().optional();
 const action = z.discriminatedUnion('action', [
   z.object({ action: z.literal('create'), username: enterpriseUsername, password: enterprisePassword,
     displayName: z.string().trim().min(2).max(32).regex(/^[^\p{Cc}]+$/u).optional() }).strict(),
@@ -69,15 +71,16 @@ export const enterpriseAdminRoutes: FastifyPluginAsync = async app => {
   app.post(path, (req, reply) => respond(reply, async () => {
     const ownerId = params.parse(req.params).userId;
     const body = z.discriminatedUnion('action', [
-      z.object({ action: z.literal('open'), name: z.string().trim().min(1).max(64), seatLimit }).strict(),
-      z.object({ action: z.literal('limit'), seatLimit }).strict(),
+      z.object({ action: z.literal('open'), name: z.string().trim().min(1).max(64), seatLimit, expiresAt }).strict(),
+      z.object({ action: z.literal('limit'), seatLimit, expiresAt }).strict(),
       z.object({ action: z.literal('add'), email }).strict(),
       z.object({ action: z.literal('revoke') }).strict(),
     ]).parse(req.body);
-    if (body.action === 'open') return { company: await provisionEnterprise(app.prisma, ownerId, body.name, body.seatLimit) };
+    if (body.action === 'open') return { company: await provisionEnterprise(app.prisma, ownerId, body.name, body.seatLimit, body.expiresAt) };
     if (body.action === 'revoke') return revokeEnterprise(app.prisma, ownerId);
     if (body.action === 'limit') {
-      const result = await app.prisma.enterprise.updateMany({ where: { ownerId, revokedAt: null }, data: { seatLimit: body.seatLimit } });
+      const result = await app.prisma.enterprise.updateMany({ where: { ownerId, revokedAt: null },
+        data: { seatLimit: body.seatLimit, ...(body.expiresAt !== undefined && { expiresAt: body.expiresAt }) } });
       if (!result.count) throw new EnterpriseError('请先开通企业主', 404);
     } else await inviteMember(app.prisma, ownerId, body.email, true);
     return { company: await ownerPanel(app.prisma, ownerId) };

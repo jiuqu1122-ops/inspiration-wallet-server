@@ -551,6 +551,51 @@ export async function provisionAdminLicense(
   }
 }
 
+export async function deductAdminCredits(
+  prisma: PrismaClient,
+  input: { userId: string; amount: string; reason: string; operationId: string },
+) {
+  const { userId, reason } = input;
+  const amount = creditDecimal(input.amount);
+  if (!amount.isFinite() || !amount.gt(0)) {
+    throw new AdminServiceError('invalid_amount', '扣减积分必须大于零', 400);
+  }
+  const idempotencyKey = 'deduct/' + input.operationId.toLowerCase();
+  const conflict = () => new AdminServiceError('operation_conflict', '该操作编号已用于另一笔调整，请刷新后确认', 409);
+  return prisma.$transaction(async tx => {
+    // Serialize concurrent retries before checking the balance, including a retry that spent the last credit.
+    const [locked] = await tx.$queryRaw<{ userId: string }[]>`
+      SELECT "userId" FROM "Wallet" WHERE "userId" = ${userId} FOR UPDATE`;
+    if (!locked) throw new AdminServiceError('user_not_found', '未找到用户钱包', 404);
+    const previous = await tx.adminOperation.findUnique({ where: { idempotencyKey } });
+    if (previous) {
+      if (previous.type !== 'DEDUCT_CREDITS' || previous.userId !== userId ||
+          !previous.amount?.eq(amount.negated()) || previous.description !== reason) throw conflict();
+      return { ...(previous.result as Prisma.JsonObject), duplicate: true };
+    }
+    const changed = await tx.wallet.updateMany({
+      where: { userId, availableCredits: { gte: amount } },
+      data: { availableCredits: { decrement: amount } },
+    });
+    if (!changed.count) throw new AdminServiceError('insufficient_credits', '个人可用积分不足，未扣减。请刷新余额后重试', 409);
+    const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId } });
+    const ledger = await tx.walletLedger.create({ data: {
+      userId, type: 'ADJUSTMENT', amount: amount.negated(), balanceAfter: wallet.availableCredits,
+      description: '管理员扣减积分：' + reason,
+    } });
+    const result = { userId, wallet: serializeWalletBalance(wallet), ledger: {
+      id: ledger.id, amount: serializeCredit(ledger.amount), balanceAfter: serializeCredit(ledger.balanceAfter),
+    } };
+    await tx.adminOperation.create({ data: {
+      type: 'DEDUCT_CREDITS', idempotencyKey, userId, amount: amount.negated(), description: reason, result,
+    } });
+    return { ...result, duplicate: false };
+  }).catch(error => {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw conflict();
+    throw error;
+  });
+}
+
 export async function grantAdminCredits(
   prisma: PrismaClient,
   input: { userId: string; amount: bigint; description: string; idempotencyKey: string },

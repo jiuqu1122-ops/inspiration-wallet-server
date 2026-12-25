@@ -345,3 +345,65 @@ describe.sequential('company-created accounts', () => {
     expect((await login()).json().account.enterprise.memberships[0].availableCredits).toBe('0.000000');
   });
 });
+
+describe.sequential('enterprise expiry and personal wallet corrections', () => {
+  it('denies new enterprise spending at expiry without moving balances or blocking settlement', async () => {
+    const company = (await api('owner')).json();
+    expect(company).toMatchObject({ expiresAt: null, expired: false });
+    const memberId = company.members.find((m: { email: string }) => m.email === email).id;
+    const limit = { action: 'limit', seatLimit: 4 };
+    const expiresAt = new Date(Date.now() - 60_000).toISOString();
+    expect((await api('owner', { ...limit, expiresAt }, admin)).statusCode).toBe(401);
+    expect((await api('admin', { ...limit, expiresAt: 'invalid' }, admin)).statusCode).toBe(400);
+    expect((await api('owner', transfer(memberId, '5'))).statusCode).toBe(200);
+    expect((await api('member', { action: 'select', memberId })).statusCode).toBe(200);
+    const job = await api('member', { id: 'before-expiry', credits: '2' }, '/hold');
+    expect(job.statusCode).toBe(200);
+    const personal = await balance('member');
+    expect((await api('admin', { ...limit, expiresAt }, admin)).json().company).toMatchObject({ expired: true, expiresAt });
+    expect((await api('admin', limit, admin)).json().company.expiresAt).toEqual(expiresAt);
+    expect((await api('member', undefined, '/account')).json().enterprise).toMatchObject({
+      selectedMemberId: memberId, memberships: expect.arrayContaining([expect.objectContaining({ id: memberId, expired: true })]),
+    });
+    expect((await api('owner', undefined, '/account')).json().enterprise.owner).toMatchObject({ expiresAt, expired: true });
+    expect((await api('owner', { action: 'invite', email: 'stranger@example.test' })).statusCode).toBe(403);
+    expect((await api('owner', transfer(memberId, '1'))).statusCode).toBe(403);
+    expect((await api('member', { id: 'expired', credits: '1' }, '/hold')).statusCode).toBe(402);
+    await settleCredits(prisma, 'member', job.json().id, { chargedCredits: '1' });
+    expect(await balance('member')).toBe(personal);
+    expect((await api('owner', { action: 'ledger', memberId })).statusCode).toBe(200);
+    expect((await api('owner', transfer(memberId, '4', 'reclaim'))).statusCode).toBe(200);
+    expect((await api('member', { action: 'select', memberId: null })).statusCode).toBe(200);
+    expect((await api('member', { action: 'select', memberId })).statusCode).toBe(403);
+    const future = new Date(Date.now() + 3600000).toISOString();
+    expect((await api('admin', { ...limit, expiresAt: future }, admin)).json().company.expired).toBe(false);
+    expect((await api('member', { action: 'select', memberId })).statusCode).toBe(200);
+    expect((await api('admin', { ...limit, expiresAt: null }, admin)).json().company.expiresAt).toBeNull();
+  });
+
+  it('deducts just the available personal credits once and audits the exact decimal and reason', async () => {
+    const path = '/admin/users/stranger/credits/deduct';
+    const input = { amount: '12.999999', reason: '纠正误发', operationId: randomUUID() };
+    const job = await api('stranger', { id: 'held-during-correction', credits: '2' }, '/hold');
+    expect(job.statusCode).toBe(200);
+    expect((await api('owner', input, path)).statusCode).toBe(401);
+    for (const amount of ['-1', '1.0000001', '1e1', '0', '0.000000']) {
+      expect((await api('admin', { ...input, amount }, path)).statusCode).toBe(400);
+    }
+    expect((await api('admin', { ...input, reason: ' ' }, path)).statusCode).toBe(400);
+    expect((await api('admin', { ...input, amount: '13.000001' }, path)).statusCode).toBe(409);
+    const responses = await Promise.all([api('admin', input, path), api('admin', input, path)]);
+    expect(responses.map(r => r.json().duplicate).sort()).toEqual([false, true]);
+    expect(responses[0]!.json().ledger.id).toBe(responses[1]!.json().ledger.id);
+    expect(responses[0]!.json().wallet).toMatchObject({ availableCredits: '0.000001', reservedCredits: '2.000000' });
+    expect((await api('admin', { ...input, amount: '1' }, path)).statusCode).toBe(409);
+    expect((await api('admin', input, '/admin/users/member/credits/deduct')).statusCode).toBe(409);
+    const rows = await prisma.walletLedger.findMany({ where: { userId: 'stranger', type: 'ADJUSTMENT' } });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.amount.toString()).toBe('-12.999999');
+    expect(rows[0]!.description).toContain(input.reason);
+    expect(await prisma.adminOperation.count({ where: { type: 'DEDUCT_CREDITS', userId: 'stranger' } })).toBe(1);
+    await releaseCredits(prisma, 'stranger', job.json().id);
+    expect(await balance('stranger')).toBe('2.000001');
+  });
+});

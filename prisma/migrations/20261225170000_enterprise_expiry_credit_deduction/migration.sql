@@ -1,0 +1,2 @@
+ALTER TABLE "Enterprise" ADD COLUMN "expiresAt" TIMESTAMP(3);
+ALTER TYPE "AdminOperationType" ADD VALUE 'DEDUCT_CREDITS';

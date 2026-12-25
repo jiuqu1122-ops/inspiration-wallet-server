@@ -7,26 +7,34 @@ export class EnterpriseError extends Error {
   constructor(message: string, readonly status = 409) { super(message); }
 }
 
+function validity({ expiresAt }: { expiresAt: Date | null }) {
+  return { expiresAt: expiresAt?.toISOString() ?? null, expired: !!expiresAt && expiresAt.getTime() <= Date.now() };
+}
+
+function requireActive(company: { expiresAt: Date | null }) {
+  if (validity(company).expired) throw new EnterpriseError('企业账号已到期，请联系平台续期', 403);
+}
+
 export const enterpriseSelect = {
-  enterprise: { select: { name: true, revokedAt: true } },
+  enterprise: { select: { name: true, revokedAt: true, expiresAt: true } },
   enterpriseMembers: {
     where: { enterprise: { revokedAt: null } },
     select: { id: true, joinedAt: true, availableCredits: true, reservedCredits: true,
       login: { select: { username: true } },
-      enterprise: { select: { name: true } } },
+      enterprise: { select: { name: true, expiresAt: true } } },
     orderBy: { createdAt: 'asc' },
   },
 } satisfies Prisma.UserSelect;
 
 export function summarizeEnterprise(user: Prisma.UserGetPayload<{ select: typeof enterpriseSelect }>, memberId?: string | null) {
-  const owner = user.enterprise && !user.enterprise.revokedAt ? { name: user.enterprise.name } : null;
+  const owner = user.enterprise && !user.enterprise.revokedAt ? { name: user.enterprise.name, ...validity(user.enterprise) } : null;
   if (!owner && !user.enterpriseMembers?.length) return undefined;
   return {
     owner,
     username: user.enterpriseMembers.find(m => m.login)?.login?.username,
     selectedMemberId: user.enterpriseMembers.find(m => m.id === memberId && m.joinedAt)?.id ?? null,
     memberships: user.enterpriseMembers.map(m => ({
-      id: m.id, name: m.enterprise.name, joined: !!m.joinedAt,
+      id: m.id, name: m.enterprise.name, joined: !!m.joinedAt, ...validity(m.enterprise),
       availableCredits: serializeCredit(m.availableCredits), reservedCredits: serializeCredit(m.reservedCredits),
     })),
   };
@@ -34,7 +42,7 @@ export function summarizeEnterprise(user: Prisma.UserGetPayload<{ select: typeof
 
 async function companyPanel(db: Db, ownerId: string, includeArchived: boolean) {
   const company = await db.enterprise.findUnique({ where: { ownerId, ...(!includeArchived && { revokedAt: null }) }, select: {
-    revokedAt: true,
+    revokedAt: true, expiresAt: true,
     name: true, seatLimit: true, owner: { select: { wallet: { select: { availableCredits: true } } } },
     members: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: {
       id: true, joinedAt: true, availableCredits: true, reservedCredits: true, lifetimeConsumed: true,
@@ -44,6 +52,7 @@ async function companyPanel(db: Db, ownerId: string, includeArchived: boolean) {
   } });
   if (!company) return null;
   return { revoked: !!company.revokedAt, panel: {
+    ...validity(company),
     name: company.name, seatLimit: company.seatLimit, availableCredits: serializeCredit(company.owner.wallet?.availableCredits ?? 0),
     members: company.members.map(m => ({
       id: m.id, ...m.user, username: m.login?.username, joined: !!m.joinedAt, availableCredits: serializeCredit(m.availableCredits),
@@ -62,7 +71,7 @@ export async function adminEnterprisePanel(db: Db, userId: string) {
   const memberships = await db.enterpriseMember.findMany({
     where: { userId, joinedAt: { not: null } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     select: { id: true, availableCredits: true, reservedCredits: true,
-      enterprise: { select: { name: true, ownerId: true, revokedAt: true } },
+      enterprise: { select: { name: true, ownerId: true, revokedAt: true, expiresAt: true } },
       user: { select: { displayName: true, email: true } }, login: { select: { username: true } } },
   });
   return {
@@ -70,19 +79,19 @@ export async function adminEnterprisePanel(db: Db, userId: string) {
     archivedCompany: owned?.revoked ? owned.panel : null,
     accounts: memberships.map(m => ({
       id: m.id, name: m.enterprise.name, ownerId: m.enterprise.ownerId, userId, ...m.user,
-      username: m.login?.username, revoked: !!m.enterprise.revokedAt,
+      username: m.login?.username, revoked: !!m.enterprise.revokedAt, ...validity(m.enterprise),
       availableCredits: serializeCredit(m.availableCredits), reservedCredits: serializeCredit(m.reservedCredits),
     })),
   };
 }
 
-export async function provisionEnterprise(db: Db, ownerId: string, name: string, seatLimit: number) {
+export async function provisionEnterprise(db: Db, ownerId: string, name: string, seatLimit: number, expiresAt: Date | null = null) {
   const user = await db.user.findFirst({ where: { id: ownerId, status: 'ACTIVE', emailVerifiedAt: { not: null },
     wallet: { isNot: null } }, select: { id: true } });
   if (!user) throw new EnterpriseError('请先选择有效的已注册邮箱账号', 400);
-  await db.enterprise.upsert({ where: { ownerId }, create: { ownerId, name, seatLimit }, update: {} });
+  await db.enterprise.upsert({ where: { ownerId }, create: { ownerId, name, seatLimit, expiresAt }, update: {} });
   await db.enterprise.updateMany({ where: { ownerId, revokedAt: { not: null } },
-    data: { revokedAt: null, name, seatLimit } });
+    data: { revokedAt: null, name, seatLimit, expiresAt } });
   return ownerPanel(db, ownerId);
 }
 
@@ -128,11 +137,12 @@ export async function inviteMember(prisma: PrismaClient, ownerId: string, email:
 
 const full = () => new EnterpriseError('子账号名额已满，请联系平台调整上限');
 
-async function lockCompany(db: Db, ownerId: string) {
+async function lockCompany(db: Db, ownerId: string, allowExpired = false) {
   // Admission, confirmation and limit changes serialize on the same company row.
-  const [company] = await db.$queryRaw<{ id: string; seatLimit: number }[]>`
-    SELECT id, "seatLimit" FROM "Enterprise" WHERE "ownerId" = ${ownerId} AND "revokedAt" IS NULL FOR UPDATE`;
+  const [company] = await db.$queryRaw<{ id: string; seatLimit: number; expiresAt: Date | null }[]>`
+    SELECT id, "seatLimit", "expiresAt" FROM "Enterprise" WHERE "ownerId" = ${ownerId} AND "revokedAt" IS NULL FOR UPDATE`;
   if (!company) throw new EnterpriseError('仅企业主可以管理子账号', 403);
+  if (!allowExpired) requireActive(company);
   return company;
 }
 
@@ -193,10 +203,11 @@ async function addMember(db: Db, ownerId: string, email: string, admin: boolean)
 export async function answerInvitation(db: Db, userId: string, id: string, accept: boolean) {
   const where = { id, userId, joinedAt: null };
   if (accept) {
-    const [company] = await db.$queryRaw<{ id: string; seatLimit: number }[]>`
-       SELECT e.id, e."seatLimit" FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
+    const [company] = await db.$queryRaw<{ id: string; seatLimit: number; expiresAt: Date | null }[]>`
+       SELECT e.id, e."seatLimit", e."expiresAt" FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
        WHERE m.id = ${id} AND m."userId" = ${userId} AND m."joinedAt" IS NULL AND e."revokedAt" IS NULL FOR UPDATE OF e`;
     if (!company) throw new EnterpriseError('邀请不存在或已处理', 404);
+    requireActive(company);
     if (await db.enterpriseMember.count({ where: { enterpriseId: company.id, joinedAt: { not: null } } }) >= company.seatLimit) throw full();
   }
   const result = accept ? await db.enterpriseMember.updateMany({ where, data: { joinedAt: new Date() } })
@@ -209,12 +220,13 @@ export async function switchBilling(db: Db, user: { sub: string; sessionId: stri
   billingMemberId: string | null) {
   const userId = user.sub;
   if (billingMemberId) {
-    const [allowed] = await db.$queryRaw<{ id: string }[]>`
-      SELECT e.id FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
+    const [allowed] = await db.$queryRaw<{ id: string; expiresAt: Date | null }[]>`
+      SELECT e.id, e."expiresAt" FROM "Enterprise" e JOIN "EnterpriseMember" m ON e.id = m."enterpriseId"
       JOIN "User" u ON u.id = e."ownerId"
       WHERE m.id = ${billingMemberId} AND m."userId" = ${userId} AND m."joinedAt" IS NOT NULL
       AND e."revokedAt" IS NULL AND u.status = 'ACTIVE' FOR SHARE OF e`;
     if (!allowed) throw new EnterpriseError('没有该企业的额度使用权限', 403);
+    requireActive(allowed);
   }
   const result = user.licenseId
     ? await db.license.updateMany({ where: { id: user.licenseId, userId, status: 'ACTIVE' }, data: { billingMemberId } })
@@ -232,7 +244,7 @@ export async function transferBudget(db: PrismaClient, ownerId: string, input: {
   const signed = direction === 'allocate' ? amount : amount.negated();
   const operationKey = ownerId + '/' + input.operationId;
   return db.$transaction(async tx => {
-    await lockCompany(tx, ownerId);
+    await lockCompany(tx, ownerId, direction === 'reclaim');
     await tx.$queryRaw`SELECT "userId" FROM "Wallet" WHERE "userId" = ${ownerId} FOR UPDATE`;
     const previous = await tx.enterpriseLedger.findUnique({ where: { operationKey } });
     if (previous) {

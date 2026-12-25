@@ -25,7 +25,8 @@ export function billingAccount(tx: Prisma.TransactionClient, userId: string, mem
       if (!memberId) return tx.wallet.updateMany({ where: { userId, availableCredits }, data });
       return tx.enterpriseMember.updateMany({ where: {
         ...member, availableCredits, joinedAt: { not: null },
-        ...(reservation ? { enterprise: { revokedAt: null, owner: { status: 'ACTIVE' } } } : {}),
+        ...(reservation ? { enterprise: { revokedAt: null, owner: { status: 'ACTIVE' },
+          OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } } : {}),
       }, data });
     },
     balance() {
