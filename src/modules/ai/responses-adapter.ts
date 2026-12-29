@@ -50,6 +50,7 @@ function inputItems(value: unknown): Row[] {
 // Do not forward request IDs, previous_response_id, provider-managed tools or custom headers.
 export function buildResponsesBody(input: {
   messages: unknown[];
+  outputLimit?: number | undefined;
   tools?: unknown[] | undefined;
   toolChoice?: unknown;
   reasoningEffort?: ReasoningEffort | undefined;
@@ -58,6 +59,7 @@ export function buildResponsesBody(input: {
   return {
     input: input.messages.flatMap(inputItems),
     store: false,
+    ...(input.outputLimit !== undefined && { max_output_tokens: input.outputLimit }),
     ...(input.reasoningEffort !== undefined && { reasoning: { effort: input.reasoningEffort } }),
     ...(input.tools?.length && {
       tools: input.tools.map(raw => {

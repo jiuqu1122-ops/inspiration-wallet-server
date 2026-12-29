@@ -8,6 +8,7 @@ import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
 import { MIN_AI_IMAGE_TAGS, normalizeImageTagAnalysis } from './tag-analysis.js';
 import { extractChatTokenUsage } from './chat-pricing.js';
+import { chatOutputLimit, resolveRouteCapacity } from './model-capacity.js';
 import { chatModelSettings, reasoningEfforts, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
 import { buildResponsesBody, ResponsesProjection } from './responses-adapter.js';
 import { creditDecimal } from '../wallets/credit-amount.js';
@@ -72,6 +73,25 @@ export class CloudAiError extends Error {
     super(message, options);
     this.name = 'CloudAiError';
   }
+}
+
+// A definitive input rejection and a completed, reasoning-only generation
+// are both terminal. Neither is a transport failure or a retryable empty reply.
+class AgentBudgetError extends CloudAiError {
+  constructor(kind: 'input' | 'output') {
+    super(kind === 'input' ? 'agent_input_limit' : 'agent_output_limit',
+      kind === 'input'
+        ? '本次输入超过模型可用的上下文长度。请压缩上下文或减少附件后再试。本次模型请求未扣除积分。'
+        : '模型用完输出额度，未生成可用答复。可降低推理强度或分步生成。本次模型请求未扣除积分。',
+      422);
+  }
+}
+
+function isInputLimitRejection(detail: string) {
+  return /\b(?:context_length_exceeded|prompt_too_long|input_too_long|input_tokens_exceeded|input_token_limit_exceeded)\b/i.test(detail)
+    || /\b(?:prompt|input)(?:\s+(?:length|tokens?))? (?:is )?(?:too long|exceeds? (?:the )?(?:model(?:'s)? )?(?:maximum|max|context|token))\b/i.test(detail)
+    || /\b(?:maximum context length|context (?:window|length) (?:limit )?exceeded|too many input tokens)\b/i.test(detail)
+    || /(?:输入|上下文)\s*(?:内容|长度|tokens?\s*(?:数|数量)?)?\s*(?:过长|超出上限|超过(?:模型|最大|限制))/i.test(detail);
 }
 
 // Only our atomic extra debit can pause a completed task. An upstream 402
@@ -434,6 +454,9 @@ async function agentHttpError(response: Response, redactInlineImages: boolean, e
   } catch {
     message = text;
   }
+  if ([400, 413, 422].includes(status) && isInputLimitRejection(code + ' ' + message)) {
+    throw new AgentBudgetError('input');
+  }
   const effortRejected = effort !== undefined && rejectsReasoningEffort(status, param, code, message, effort);
   const safeMessage = sanitizeAgentUpstreamDetail(message, redactInlineImages);
   const safeCode = code.replace(/[^A-Za-z0-9_.-]/g, '').slice(0, 100);
@@ -442,7 +465,9 @@ async function agentHttpError(response: Response, redactInlineImages: boolean, e
     safeCode ? `[${safeCode}]` : '',
     safeMessage ? `：${safeMessage}` : '',
   ].filter(Boolean).join('');
-  return new AgentUpstreamHttpError(status, detail, agentRetryAfterMs(response.headers.get('retry-after')), effortRejected);
+  const legacyTokenField = (param === 'max_completion_tokens' || /\bmax_completion_tokens\b/.test(message))
+    && /unsupported|not supported|unknown|unrecognized|unexpected|not permitted/i.test(code + ' ' + message);
+  return new AgentUpstreamHttpError(status, detail, agentRetryAfterMs(response.headers.get('retry-after')), effortRejected, legacyTokenField);
 }
 
 type AgentToolCallAccumulator = {
@@ -763,6 +788,7 @@ export class AgentCompletionSseParser {
     } catch {
       throw new CloudAiError('provider_invalid_response', 'Agent channel returned an invalid stream event', 502);
     }
+    checkAgentBudget(value, this.blocks.size > 0);
     if (this.responses) {
       value = this.responses.accept(value);
       if (!value) return;
@@ -833,6 +859,7 @@ export class AgentCompletionResponseAccumulator {
   finish() {
     if (this.parser) return this.parser.finish();
     const result = parseAgentCompletionResponseText(this.buffered);
+    checkAgentBudget(result, false);
     if (providerFailureMessage(result)) {
       throw reportedAgentFailure(result);
     }
@@ -964,6 +991,7 @@ class AgentUpstreamHttpError extends Error {
     public readonly detail: string,
     public readonly retryAfterMs?: number,
     public readonly effortRejected = false,
+    public readonly legacyTokenField = false,
   ) {
     super(detail);
     this.name = 'AgentUpstreamHttpError';
@@ -996,6 +1024,85 @@ class AgentNoReplyError extends AgentUpstreamUnconfirmedError {}
 
 function isContentRejection(detail: string) {
   return /content[_ ](?:policy|filter)|moderation|safety[_ ]system|sensitive content|安全审核|敏感内容|违规内容|审核不通过/i.test(detail);
+}
+
+function hasUsableAgentReply(value: unknown) {
+  const row = objectValue(value);
+  if (streamedText(row?.output_text).trim() || streamedText(objectValue(row?.response)?.output_text).trim()) return true;
+  return Array.isArray(row?.choices) && row.choices.some(candidate => {
+    const choice = objectValue(candidate);
+    const message = objectValue(choice?.message) ?? objectValue(choice?.delta);
+    const tools = message?.tool_calls;
+    return analysisResponseContentText(message?.content).trim() || streamedText(choice?.text).trim()
+      || streamedText(message?.refusal).trim() || scalarString(objectValue(message?.function_call)?.name)
+      || Array.isArray(tools) && tools.some(call => scalarString(objectValue(objectValue(call)?.function)?.name));
+  });
+}
+
+function checkAgentOutputLimit(value: unknown) {
+  const row = objectValue(value);
+  const usage = objectValue(row?.usage);
+  const reasoning = objectValue(usage?.output_tokens_details ?? usage?.completion_tokens_details)?.reasoning_tokens;
+  // Normalize decimal strings exactly as the wallet does when charging a reply.
+  const tokens = reasoning == null ? undefined : extractChatTokenUsage(value)?.outputTokens;
+  const choices = Array.isArray(row?.choices) ? row.choices : [];
+  const truncated = choices.some(raw => ['length', 'max_tokens', 'max_output_tokens'].includes(scalarString(objectValue(raw)?.finish_reason)));
+  if (truncated) {
+    // An incomplete tool call cannot be run, even if a name was streamed.
+    const visible = choices.some(raw => {
+      const choice = objectValue(raw);
+      const msg = objectValue(choice?.message) ?? objectValue(choice?.delta);
+      return analysisResponseContentText(msg?.content).trim() || streamedText(choice?.text).trim() || streamedText(msg?.refusal).trim();
+    });
+    if (!visible) throw new AgentBudgetError('output');
+  }
+  if (tokens && tokens.toString() === scalarString(reasoning) && !hasUsableAgentReply(value)) {
+    throw new AgentBudgetError('output');
+  }
+}
+
+function checkAgentBudget(value: unknown, partial: boolean) {
+  const row = objectValue(value);
+  const response = objectValue(row?.response) ?? row;
+  const error = objectValue(row?.error) ?? objectValue(response?.error);
+  const failure = providerFailureMessage(value);
+  const filtered = Array.isArray(row?.choices) && row.choices.some(choice => objectValue(choice)?.finish_reason === 'content_filter');
+  const detail = [error?.code, error?.type, row?.code, objectValue(response?.incomplete_details)?.reason,
+    row?.type === 'error' ? row.message : '', failure].map(scalarString).join(' ');
+  if (filtered || isContentRejection(detail)) {
+    throw new CloudAiError('provider_content_rejected', '上游服务拒绝处理此内容', 400);
+  }
+  // Responses can finish with reasoning items only, or with an incomplete
+  // tool call that the normal projection must reject before tool dispatch.
+  if (row?.type === 'response.incomplete' || row?.type === 'response.completed' || row?.object === 'response') {
+    const output = response?.output;
+    if (Array.isArray(output)) {
+      const incomplete = row.type === 'response.incomplete' || response?.status === 'incomplete';
+      const noReply = output.every(item => {
+        const entry = objectValue(item);
+        if (entry?.type === 'reasoning') return true;
+        return entry?.type === 'message' && Array.isArray(entry.content)
+          && entry.content.every(part => !scalarString(objectValue(part)?.text) && !scalarString(objectValue(part)?.refusal));
+      });
+      if (!partial && incomplete && noReply && isInputLimitRejection(detail)) throw new AgentBudgetError('input');
+      // A zero-token empty envelope without an upper-limit reason is still
+      // eligible for the existing no-output channel fallback.
+      if (incomplete && !partial && output.length === 0 && objectValue(response?.usage)?.output_tokens === 0
+        && !objectValue(response?.incomplete_details)?.reason) {
+        throw new AgentNoReplyError('Agent channel ended without producing any output');
+      }
+      if (incomplete && output.some(item => objectValue(item)?.type === 'function_call')) {
+        throw new AgentBudgetError('output');
+      }
+      if (noReply) {
+        if (incomplete) throw new AgentBudgetError('output');
+        checkAgentOutputLimit(response);
+      }
+    }
+  }
+  if (failure || error || row?.type === 'error' || row?.type === 'response.failed' || row?.type === 'response.cancelled') {
+    if (!partial && isInputLimitRejection(detail)) throw new AgentBudgetError('input');
+  }
 }
 
 function reportedAgentFailure(value: unknown, partial = false) {
@@ -1252,9 +1359,14 @@ async function requestStreamingCompletion(
     // Preserve legacy stream_options negotiation, but dropping include_usage
     // cannot fix a rejection of the required reasoning setting.
     if (chat && (response.status === 400 || response.status === 422)) {
-      if (reasoningEffort !== undefined) failure = await agentHttpError(response, redactInlineImages, reasoningEffort);
-      else await response.body?.cancel().catch(() => undefined);
-      if (!failure?.effortRejected && !isContentRejection(failure?.detail ?? '')) {
+      failure = await agentHttpError(response, redactInlineImages, reasoningEffort);
+      if (!failure.effortRejected && !isContentRejection(failure.detail)) {
+        // Older OpenAI-compatible gateways only accept max_tokens. Negotiate
+        // that field only on an explicit rejection, never after generation.
+        if (failure.legacyTokenField && body.max_completion_tokens !== undefined) {
+          const { max_completion_tokens, ...rest } = body;
+          body = { ...rest, max_tokens: max_completion_tokens };
+        }
         controller.signal.throwIfAborted();
         response = await sendAndWaitForFirstResponse(false);
         failure = undefined;
@@ -1335,6 +1447,7 @@ async function requestStreamingCompletion(
     }
     accumulator.push(decoder.decode());
     result = accumulator.finish();
+    checkAgentOutputLimit(result);
     const reply = objectValue(result);
     if (!reply || !Object.keys(reply).length || (Array.isArray(reply.choices) && !reply.choices.length && !reply.output_text)) {
       throw new AgentNoReplyError('Agent channel returned no completion');
@@ -1343,7 +1456,8 @@ async function requestStreamingCompletion(
     if (finalEvents.length) await options?.onModelEvents?.(finalEvents);
   } catch (error) {
     controller.abort();
-    if (options?.signal?.aborted || error instanceof CloudAiError && error.code === 'provider_content_rejected') throw error;
+    if (options?.signal?.aborted || error instanceof AgentBudgetError
+      || error instanceof CloudAiError && error.code === 'provider_content_rejected') throw error;
     if (byteCount === 0 || error instanceof CloudAiError && error.code === 'provider_invalid_response') {
       throw new AgentNoReplyError('Agent channel returned no usable reply', error);
     }
@@ -1361,12 +1475,14 @@ async function requestStreamingCompletion(
 
 export function buildAgentProviderRequestBody(input: {
   messages: unknown[];
+  outputLimit?: number | undefined;
   tools?: unknown[] | undefined;
   toolChoice?: unknown;
   reasoningEffort?: ReasoningEffort | undefined;
 }) {
   return {
     messages: input.messages,
+    ...(input.outputLimit !== undefined && { max_completion_tokens: input.outputLimit }),
     ...(input.reasoningEffort !== undefined && { reasoning_effort: input.reasoningEffort }),
     ...(input.tools?.length
       ? {
@@ -1384,6 +1500,7 @@ async function requestAgentCompletionFromProvider(
     geminiMessages: () => Promise<unknown[]>;
     canonicalModelKey: string;
     chatProtocol: ChatProtocol;
+    outputLimit?: number | undefined;
     tools?: unknown[] | undefined;
     toolChoice?: unknown;
     reasoningEffort?: ReasoningEffort | undefined;
@@ -2036,6 +2153,14 @@ export async function executeWalletAgentChat(
       throw new CloudAiError('provider_unavailable', '当前没有可用的 Agent 渠道', 503);
     }
     const failures: string[] = [];
+    const outputLimit = usageContext === 'chat' && canonicalModel
+      ? chatOutputLimit(await resolveRouteCapacity(prisma, canonicalModelKey, canonicalModel.capabilities,
+        providerAttempts.map(({ provider, route }) => ({
+          channelId: provider.id,
+          upstreamModelId: route?.upstreamModelId ?? legacyUpstreamModelForCanonical(canonicalModelKey, 'chat'),
+          override: route?.capabilitiesOverride,
+        }))))
+      : undefined;
     let result: unknown;
     let requestAttempt = 0;
     // Try distinct configured channels first. A transient failure rejoins at
@@ -2080,6 +2205,7 @@ export async function executeWalletAgentChat(
       const initialModel = modelCandidates[0];
       const providerAttemptInput = {
         ...providerInput,
+        outputLimit,
         ...(initialModel && { model: initialModel }),
         chatProtocol: resolveChatProtocol(canonicalModel?.capabilities, providerRoute?.capabilitiesOverride),
       };
@@ -2125,6 +2251,7 @@ export async function executeWalletAgentChat(
             ? options.signal.reason
             : new Error('Task cancelled');
         }
+        if (error instanceof AgentBudgetError) throw error;
         if (modelEventsObserved) throw new AgentUpstreamUnconfirmedError('Model output was already observed; provider replay is forbidden', error);
         if (error instanceof ReferenceUploadError || error instanceof CloudAiError && error.code === 'provider_content_rejected') throw error;
         if (error instanceof AgentUpstreamHttpError && isContentRejection(error.detail)) {

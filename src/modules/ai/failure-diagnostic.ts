@@ -12,6 +12,8 @@ const KNOWN_MESSAGES: Record<string, string> = {
   PROVIDER_CONTENT_REJECTED: '上游安全策略拒绝了提示词或参考图片',
   PROVIDER_INVALID_REQUEST: '上游拒绝请求参数，请核对模型规格及素材要求',
   PROVIDER_REASONING_EFFORT_REJECTED: '上游拒绝了所选的推理强度，请核对该模型和渠道的档位及接口协议',
+  AGENT_INPUT_LIMIT: '本次对话超出模型可用的上下文长度',
+  AGENT_OUTPUT_LIMIT: '模型耗尽输出额度，未生成可用答复',
   PROVIDER_PROMPT_TOO_LONG: '\u63d0\u793a\u8bcd\u8d85\u8fc7\u5f53\u524d\u6a21\u578b\u6216\u751f\u56fe\u6e20\u9053\u652f\u6301\u7684\u957f\u5ea6\u4e0a\u9650',
   PROVIDER_IMAGE_URL_BLOCKED: '渠道拒绝参考图片 URL，请配置渠道确认支持的 Data URL 或允许的公开 HTTPS 图片地址',
   PROVIDER_SERVER_ERROR: '上游服务返回错误',
@@ -26,6 +28,7 @@ const KNOWN_MESSAGES: Record<string, string> = {
 const SAFE_STAGES = new Set(['image_generation', 'text_request', 'video_submit', 'video_task', 'result_persistence', 'request_recovery',
   'canvas_layer_source', 'canvas_layer_submit', 'canvas_layer_result', 'canvas_layer_download', 'canvas_layer_decode']);
 const SAFE_CAUSE_CODES = new Set([
+  'agent_input_limit', 'agent_output_limit',
   'REASONING_EFFORT_REJECTED',
   'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ENOSPC', 'EACCES', 'ENOENT',
   'EHOSTUNREACH', 'ENETUNREACH',
@@ -223,7 +226,10 @@ export function buildFailureDiagnostic(
     const match = text.match(/(?:\bHTTP\s+|upstream\s+error\s*:\s*)(4\d\d|5\d\d)\b/i);
     if (match) httpStatus = Number(match[1]);
   }
-  if (context.stage === 'text_request' && causeCode === 'REASONING_EFFORT_REJECTED') {
+  if (context.stage === 'text_request' && (causeCode === 'agent_input_limit' || causeCode === 'agent_output_limit')) {
+    code = causeCode === 'agent_input_limit' ? 'AGENT_INPUT_LIMIT' : 'AGENT_OUTPUT_LIMIT';
+  }
+  else if (context.stage === 'text_request' && causeCode === 'REASONING_EFFORT_REJECTED') {
     code = 'PROVIDER_REASONING_EFFORT_REJECTED';
   }
   else if (/Image URL is blocked|图片\s*URL\s*不符合安全策略/i.test(text)) {

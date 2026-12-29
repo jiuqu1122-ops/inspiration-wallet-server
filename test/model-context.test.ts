@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { getModelContextCapacity, projectModelContext, readModelCapacity } from '../src/modules/ai/model-context.js';
+import { chatOutputLimit } from '../src/modules/ai/model-capacity.js';
 import { normalizeModelCapabilities, normalizePublicModelCapabilities } from '../src/modules/ai/model-catalog.js';
 import { chatModelSettings, resolveChatProtocol } from '../src/modules/ai/reasoning-effort.js';
 import { upstreamContextMetadata } from '../src/modules/ai/upstream-sync.js';
@@ -100,6 +101,18 @@ describe('explicit model context capacity', () => {
       { key: 'b', override: {}, discovery: { context_length: 256000, outputTokenLimit: 16000 } },
     ]);
     expect(result).toMatchObject({ contextWindowTokens: 256000, maxOutputTokens: 16000, source: 'mixed' });
+  });
+  it('respects a smaller known limit even when a fallback has no metadata', () => {
+    const limits = projectModelContext('model', {}, [
+      { key: 'a', override: { maxOutputTokens: 6000 }, discovery: 32000 },
+      { key: 'b', override: null, discovery: null },
+    ]);
+    expect(limits).toMatchObject({ contextWindowTokens: 32000, maxOutputTokens: 6000 });
+    expect(chatOutputLimit(limits)).toBe(6000);
+    expect(chatOutputLimit({ contextWindowTokens: 32000 })).toBe(8000);
+    expect(chatOutputLimit({ contextWindowTokens: 272000 })).toBe(32768);
+    expect(chatOutputLimit({ contextWindowTokens: null })).toBeUndefined();
+    expect(chatOutputLimit({ contextWindowTokens: 3000 })).toBe(2999);
   });
   it('refuses a partial discovery window unless a canonical declaration covers the unknown route', () => {
     const routes = [{ key: 'a', override: null, discovery: 256000 }, { key: 'b', override: null, discovery: null }];
