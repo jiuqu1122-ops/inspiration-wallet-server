@@ -9,7 +9,7 @@ import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
 import { MIN_AI_IMAGE_TAGS, normalizeImageTagAnalysis } from './tag-analysis.js';
 import { extractChatTokenUsage } from './chat-pricing.js';
 import { resolveChatRouteCapacities } from './model-capacity.js';
-import { prepareChatContext, rejectedOutputAllowance, type ChatCapacity } from './chat-context.js';
+import { prepareChatContext, rejectedDialoguePlan, rejectedOutputAllowance, type ChatCapacity } from './chat-context.js';
 import { chatModelSettings, reasoningEfforts, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
 import { buildResponsesBody, ResponsesProjection } from './responses-adapter.js';
 import { creditDecimal } from '../wallets/credit-amount.js';
@@ -672,7 +672,7 @@ function buildAgentCompletionResult(
 
 export class AgentCompletionSseParser {
   private readonly responses?: ResponsesProjection;
-  constructor(protocol: ChatProtocol = 'chat_completions') {
+  constructor(protocol: ChatProtocol = 'chat_completions', private readonly summaryOnly = false) {
     if (protocol === 'responses') this.responses = new ResponsesProjection();
   }
 
@@ -762,6 +762,9 @@ export class AgentCompletionSseParser {
     }
     const hasFinishReason = Array.from(this.choices.values())
       .some(choice => choice.finishReason !== null && choice.finishReason !== undefined);
+    if (this.summaryOnly && (!hasFinishReason || this.choices.size !== 1)) {
+      throw new AgentUpstreamUnconfirmedError('Missing summary completion confirmation');
+    }
     if (!this.done && this.choices.size > 0 && !hasFinishReason) {
       throw new AgentUpstreamUnconfirmedError('Agent channel stream ended unexpectedly');
     }
@@ -813,6 +816,13 @@ export class AgentCompletionSseParser {
     }
     if (Array.isArray(record.choices)) {
       record.choices.forEach((choice, index) => {
+        if (this.summaryOnly) {
+          const raw = objectValue(choice);
+          const delta = objectValue(raw?.delta) ?? objectValue(raw?.message);
+          if (delta?.function_call || (Array.isArray(delta?.tool_calls) && delta.tool_calls.length)) {
+            throw new AgentUpstreamUnconfirmedError('Unexpected tool in summary');
+          }
+        }
         mergeStreamedChoice(this.choices, choice, index);
         const choiceIndex = typeof objectValue(choice)?.index === 'number' ? objectValue(choice)!.index as number : index;
         const merged = this.choices.get(choiceIndex);
@@ -835,9 +845,10 @@ export class AgentCompletionResponseAccumulator {
   private buffered = '';
   private jsonEvents: ModelStreamEvent[] = [];
 
-  constructor(contentType = '', private readonly protocol: ChatProtocol = 'chat_completions') {
+  constructor(contentType = '', private readonly protocol: ChatProtocol = 'chat_completions',
+    private readonly summaryOnly = false) {
     this.parser = contentType.toLowerCase().includes('text/event-stream')
-      ? new AgentCompletionSseParser(protocol)
+      ? new AgentCompletionSseParser(protocol, summaryOnly)
       : null;
   }
 
@@ -849,7 +860,7 @@ export class AgentCompletionResponseAccumulator {
     }
     this.buffered += chunk;
     if (!looksLikeAgentSsePayload(this.buffered)) return;
-    this.parser = new AgentCompletionSseParser(this.protocol);
+    this.parser = new AgentCompletionSseParser(this.protocol, this.summaryOnly);
     this.parser.push(this.buffered);
     this.buffered = '';
   }
@@ -880,7 +891,7 @@ export class AgentCompletionResponseAccumulator {
         if (fn && objectValue(fn.arguments)) fn.arguments = JSON.stringify(fn.arguments);
       }
     }
-    const projection = new AgentCompletionSseParser(this.protocol);
+    const projection = new AgentCompletionSseParser(this.protocol, this.summaryOnly);
     projection.push(`data: ${JSON.stringify(result)}\n\ndata: [DONE]\n\n`);
     const normalized = projection.finish();
     this.jsonEvents.push(...projection.drainEvents());
@@ -1311,6 +1322,7 @@ async function requestStreamingCompletion(
   redactInlineImages = false,
   protocol: ChatProtocol = 'chat_completions',
   reasoningEffort?: ReasoningEffort,
+  summaryOnly = false,
 ) {
   const secrets = decryptProviderSecrets(provider.encryptedSecrets);
   const controller = linkedAbortController(options?.signal);
@@ -1409,7 +1421,7 @@ async function requestStreamingCompletion(
   const contentType = response.headers.get('content-type')?.toLowerCase() ?? '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  const accumulator = new AgentCompletionResponseAccumulator(contentType, protocol);
+  const accumulator = new AgentCompletionResponseAccumulator(contentType, protocol, summaryOnly);
   let firstChunkMs: number | undefined;
   let lastProgressAt = 0;
   let byteCount = 0;
@@ -1508,6 +1520,7 @@ async function requestAgentCompletionFromProvider(
   input: {
     messages: unknown[];
     geminiMessages: () => Promise<unknown[]>;
+    overflowRecovery: { attempted: boolean; replace?: (messages: unknown[]) => unknown[] };
     canonicalModelKey: string;
     chatProtocol: ChatProtocol;
     capacity?: ChatCapacity | undefined;
@@ -1532,7 +1545,8 @@ async function requestAgentCompletionFromProvider(
     preferProviderDefault,
   );
   const inlineImages = usesGeminiImageTransport(model) || usesGeminiImageTransport(input.canonicalModelKey);
-  const messages = inlineImages ? await input.geminiMessages() : input.messages;
+  const original = inlineImages ? await input.geminiMessages() : input.messages;
+  const messages = input.overflowRecovery.replace?.(original) ?? original;
   const initial = prepareChatContext(messages, input.tools, input.toolChoice, input.capacity);
   let observed = false;
   const send = (plan: typeof initial) => requestStreamingCompletion(
@@ -1551,8 +1565,10 @@ async function requestAgentCompletionFromProvider(
     input.reasoningEffort,
   );
   const { result } = await send(initial).catch(async (error: unknown) => {
-    if (!(error instanceof AgentBudgetError) || !error.rejection || observed || input.usageContext !== 'chat') throw error;
+    if (!(error instanceof AgentBudgetError) || !error.rejection || observed || input.usageContext !== 'chat'
+      || input.overflowRecovery.attempted) throw error;
     options?.signal?.throwIfAborted();
+    input.overflowRecovery.attempted = true;
     // The gateway can report the exact remaining allowance. Otherwise reduce
     // history once. Reuse the request, reservation, model, tools and effort.
     const { allowance } = error.rejection;
@@ -1560,8 +1576,29 @@ async function requestAgentCompletionFromProvider(
       return send({ ...initial, outputLimit: allowance });
     }
     const reduced = prepareChatContext(initial.messages, input.tools, input.toolChoice, input.capacity, true);
-    if (reduced.messages === initial.messages) throw error;
-    return send({ ...reduced, outputLimit: initial.outputLimit ?? reduced.outputLimit });
+    if (reduced.messages !== initial.messages) {
+      return send(reduced);
+    }
+    // No safe tool reduction remains. Isolate the model's handoff from
+    // tool execution, visible events and the user's final billing receipt.
+    // Never recurse into routing or replay a failed/partial summary.
+    const plan = !allowance && rejectedDialoguePlan(initial.messages, input.capacity);
+    if (!plan) throw error;
+    const summary = { messages: plan.prompt, outputLimit: plan.outputLimit, reasoningEffort: input.reasoningEffort };
+    const handoff = await requestStreamingCompletion(
+      provider, model, input.chatProtocol === 'responses' ? buildResponsesBody(summary) : buildAgentProviderRequestBody(summary),
+      options?.signal ? { signal: options.signal } : undefined, attempt, inlineImages, input.chatProtocol, input.reasoningEffort, true,
+    ).catch(() => {
+      options?.signal?.throwIfAborted();
+      throw error;
+    });
+    options?.signal?.throwIfAborted();
+    const replace = !providerFailureMessage(handoff.result) && plan.replacement(handoff.result);
+    if (!replace) throw error;
+    input.overflowRecovery.replace = replace;
+    const projected = replace(initial.messages);
+    const { outputLimit } = prepareChatContext(projected, input.tools, input.toolChoice, input.capacity);
+    return send({ messages: projected, outputLimit });
   });
   const providerFailure = providerFailureMessage(result);
   if (providerFailure) {
@@ -2156,6 +2193,8 @@ export async function executeWalletAgentChat(
       usageContext,
       canonicalModelKey,
       messages: await resolveReferenceImages(),
+      // Share the guard across every channel attempt for this single reservation.
+      overflowRecovery: { attempted: false },
       geminiMessages: () => (geminiMessages ??= resolveReferenceImages('inline')),
     };
     const providersById = new Map(allProviders.map(provider => [provider.id, provider]));

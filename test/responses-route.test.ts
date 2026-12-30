@@ -145,18 +145,101 @@ describe('wallet chat over configured provider protocols', () => {
         content: expect.stringMatching(/^head.*已压缩.*tail$/s) }, original[4]] });
     expect(messages).toEqual(original);
   });
+  const originalPair = [{ role: 'user', content: '首轮要求' + '保留原文'.repeat(600) + '更正为蓝色' },
+    { role: 'assistant', content: '已选择蓝色' }];
+  const overflow = () => Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 });
+  it.each(['chat_completions', 'responses'] as const)('uses an isolated model handoff for a rejected text history (%s)', async protocol => {
+    const handoff = '摘要保留更正为蓝色';
+    const fx = fixture(protocol, i => {
+      if (i === 1) return overflow();
+      if (i === 2) return protocol === 'responses' ? stream({ ...completed, response: { ...completed.response,
+        output: [{ type: 'message', content: [{ type: 'output_text', text: handoff }] }] } })
+        : Response.json({ choices: [{ message: { role: 'assistant', content: handoff }, finish_reason: 'stop' }] });
+      return protocol === 'responses' ? stream(completed) : chat();
+    });
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 96000 });
+    const messages = [{ role: 'system', content: 'rules' }, ...originalPair,
+      { role: 'user', content: 'recent question' }, { role: 'assistant', content: 'recent answer' }, ...input.messages];
+    const copy = structuredClone(messages);
+    const events: unknown[] = [];
+    const result = await executeWalletAgentChat(fx.prisma, { ...input, messages, reasoningEffort: 'high' },
+      { onModelEvents: async batch => { events.push(...batch); } });
+    expect(fx.calls).toHaveLength(3);
+    const [initial, summary, retry] = fx.calls;
+    expect(summary!.url).toBe(initial!.url);
+    expect(retry!.url).toBe(initial!.url);
+    expect(summary!.body).not.toHaveProperty('tools');
+    expect(JSON.stringify(summary!.body)).toContain(originalPair[0]!.content);
+    expect(JSON.stringify(summary!.body)).not.toMatch(/recent question|Inspect this output|call_1/);
+    expect(JSON.stringify(retry!.body)).toContain(handoff);
+    expect(JSON.stringify(retry!.body)).not.toContain(originalPair[0]!.content);
+    for (const expected of ['recent question', 'recent answer', 'Inspect this output.', 'call_1', 'rules']) {
+      expect(JSON.stringify(retry!.body)).toContain(expected);
+    }
+    expect(retry!.body.tools).toEqual(initial!.body.tools);
+    expect(JSON.stringify([events, result])).not.toContain(handoff);
+    expect(messages).toEqual(copy);
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+    expect(fx.settle).toHaveBeenCalledOnce();
+  });
+  it('reprices the restored output space and reuses only the verified handoff on failover', async () => {
+    const fx = fixture('chat_completions', i => i === 1 ? overflow() : i === 3 ? new Response(null, { status: 503 })
+      : i === 4 ? stream(completed) : chat());
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 8000, maxOutputTokens: 6000 });
+    const messages = [{ role: 'user', content: '旧'.repeat(5000) }, { role: 'assistant', content: '旧答复' },
+      { role: 'user', content: '新'.repeat(3100) }];
+    await executeWalletAgentChat(fx.prisma, { ...input, tools: [], messages });
+    expect(fx.calls).toHaveLength(4);
+    expect(fx.calls[2]!.body.max_completion_tokens).toBeGreaterThan(4500);
+    for (const request of fx.calls.slice(2)) {
+      expect(JSON.stringify(request.body)).toContain('此前对话摘要');
+      expect(JSON.stringify(request.body)).toContain(messages[2]!.content);
+      expect(JSON.stringify(request.body)).not.toContain('旧答复');
+    }
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+  });
+  it.each(['length', 'expanded', 'tool', 'rejected', 'cancelled', 'missing-stop', 'legacy-tool'] as const)(
+    'does not retry the task with a failed or invalid summary (%s)', async kind => {
+      const controller = new AbortController();
+      const fx = fixture('chat_completions', i => {
+        if (i === 1 || kind === 'rejected') return overflow();
+        if (kind === 'cancelled') controller.abort(new Error('fixture cancel'));
+        if (kind === 'missing-stop' || kind === 'legacy-tool') {
+          const choice = kind === 'missing-stop' ? { delta: { content: 'half' } }
+            : { delta: { content: 'half', function_call: { name: 'read_image' } }, finish_reason: 'stop' };
+          return new Response('data: ' + JSON.stringify({ choices: [choice] }) + '\n\ndata: [DONE]\n\n',
+            { headers: { 'content-type': 'text/event-stream' } });
+        }
+        return Response.json({ choices: [{ message: { role: 'assistant', content: kind === 'expanded' ? '大'.repeat(3000) : '摘要',
+          ...(kind === 'tool' && { tool_calls: input.messages[1]!.tool_calls }) }, finish_reason: kind === 'length' ? 'length' : 'stop' }] });
+      });
+      Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 96000 });
+      await expect(executeWalletAgentChat(fx.prisma, { ...input, messages: [...originalPair, ...input.messages] },
+        { signal: controller.signal })).rejects.toBeDefined();
+      expect(fx.calls).toHaveLength(2);
+      expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
+    });
+  const previousToolTurn = [
+    { role: 'user', content: 'old' },
+    { role: 'assistant', content: null, tool_calls: [{ id: 'call_old', type: 'function',
+      function: { name: 'read_image', arguments: '{"file_path":"old.png"}' } }] },
+    { role: 'tool', tool_call_id: 'call_old', content: 'tool detail '.repeat(1000) },
+    { role: 'assistant', content: 'history '.repeat(700) },
+  ];
   it.each(['chat_completions', 'responses'] as const)('recovers a rejected context once in the same wallet request (%s)', async protocol => {
     const fx = fixture(protocol, i => i === 1
       ? Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })
       : protocol === 'responses' ? stream(completed) : chat());
     Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 96000 });
     await executeWalletAgentChat(fx.prisma, { ...input, messages: [
-      { role: 'user', content: 'old' }, { role: 'assistant', content: 'history '.repeat(700) }, ...input.messages,
+      ...previousToolTurn, ...input.messages,
     ] });
     expect(fx.calls).toHaveLength(2);
     expect(fx.calls[1]!.url).toEqual(fx.calls[0]!.url);
     const reduced = JSON.stringify(fx.calls[1]!.body);
     expect(reduced.length).toBeLessThan(JSON.stringify(fx.calls[0]!.body).length);
+    expect(reduced).toContain('history '.repeat(700));
+    expect(reduced).toContain('call_old');
     expect(reduced).toContain('Inspect this output.');
     expect(reduced).toContain('call_1');
     expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
@@ -168,7 +251,7 @@ describe('wallet chat over configured provider protocols', () => {
       : Response.json({ choices: [{ message: { content: '' }, finish_reason: 'length' }],
         usage: { completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } }));
     await expect(executeWalletAgentChat(fx.prisma, { ...input, messages: [
-      { role: 'assistant', content: 'history '.repeat(3000) }, ...input.messages,
+      ...previousToolTurn, ...input.messages,
     ] })).rejects.toMatchObject({ code: 'agent_' + kind + '_limit' });
     expect(fx.calls).toHaveLength(kind === 'input' ? 2 : 1);
     expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
@@ -201,7 +284,7 @@ describe('wallet chat over configured provider protocols', () => {
       error: { code: 'context_length_exceeded', message: 'input too long' },
     } }));
     await expect(executeWalletAgentChat(fx.prisma, { ...input, messages: [
-      { role: 'assistant', content: 'history '.repeat(3000) }, ...input.messages,
+      ...previousToolTurn, ...input.messages,
     ] })).rejects.toBeDefined();
     expect(fx.calls).toHaveLength(1);
     expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
