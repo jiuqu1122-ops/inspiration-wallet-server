@@ -6,6 +6,7 @@ import {
 import { metasoMiniMaxDispatcher } from '../providers/metaso-transport.js';
 import { assertPublicProviderUrl, isMetasoMiniMax, minimaxH3EndpointPath, providerEndpoint } from '../providers/url.js';
 import { buildFailureDiagnostic } from './failure-diagnostic.js';
+import { readModelCapacity } from './model-capacity.js';
 import {
   catalogAliasKey,
   explicitCanonicalModelKey,
@@ -164,12 +165,9 @@ function refreshedRouteMetadata(current: unknown, discovered: Prisma.InputJsonVa
 
 /** Keep explicit discovery limits, including Gemini/OpenAI-compatible metadata, out of pricing. */
 export function upstreamContextMetadata(record: Record<string, unknown>) {
-  const keys = ['contextWindowTokens', 'maxContextTokens', 'context_window_tokens', 'max_context_tokens', 'contextWindow', 'context_window', 'context_length',
-    'inputTokenLimit', 'input_token_limit', 'maxOutputTokens', 'max_output_tokens', 'outputTokenLimit', 'output_token_limit'];
-  const explicit = Object.fromEntries(keys.filter(key => record[key] !== undefined).map(key => [key, record[key]]));
-  if (!Object.keys(explicit).length) return jsonValue(record.context);
-  const context = objectValue(record.context);
-  return jsonValue({ ...(context ?? (record.context !== undefined ? { contextWindowTokens: record.context } : {})), ...explicit });
+  const limits = readModelCapacity(record, true);
+  if (limits.contextWindowTokens === undefined && limits.maxOutputTokens === undefined) return jsonValue(record.context);
+  return jsonValue({ ...objectValue(record.context), ...limits });
 }
 
 function normalizeModel(provider: AiProviderChannel, item: unknown, adapter: string): NormalizedUpstreamModel | null {

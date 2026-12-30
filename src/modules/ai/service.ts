@@ -8,7 +8,8 @@ import { decryptProviderSecrets } from '../../lib/provider-secrets.js';
 import { assertPublicProviderUrl, providerEndpoint } from '../providers/url.js';
 import { MIN_AI_IMAGE_TAGS, normalizeImageTagAnalysis } from './tag-analysis.js';
 import { extractChatTokenUsage } from './chat-pricing.js';
-import { chatOutputLimit, resolveRouteCapacity } from './model-capacity.js';
+import { resolveChatRouteCapacities } from './model-capacity.js';
+import { prepareChatContext, rejectedOutputAllowance, type ChatCapacity } from './chat-context.js';
 import { chatModelSettings, reasoningEfforts, resolveChatProtocol, type ChatProtocol, type ReasoningEffort } from './reasoning-effort.js';
 import { buildResponsesBody, ResponsesProjection } from './responses-adapter.js';
 import { creditDecimal } from '../wallets/credit-amount.js';
@@ -75,10 +76,10 @@ export class CloudAiError extends Error {
   }
 }
 
-// A definitive input rejection and a completed, reasoning-only generation
-// are both terminal. Neither is a transport failure or a retryable empty reply.
+// Only a verified pre-generation rejection can be recovered in-place.
+// An exhausted completion is never eligible for another paid attempt.
 class AgentBudgetError extends CloudAiError {
-  constructor(kind: 'input' | 'output') {
+  constructor(kind: 'input' | 'output', readonly rejection?: { allowance?: number | undefined }) {
     super(kind === 'input' ? 'agent_input_limit' : 'agent_output_limit',
       kind === 'input'
         ? '本次输入超过模型可用的上下文长度。请压缩上下文或减少附件后再试。本次模型请求未扣除积分。'
@@ -454,8 +455,11 @@ async function agentHttpError(response: Response, redactInlineImages: boolean, e
   } catch {
     message = text;
   }
-  if ([400, 413, 422].includes(status) && isInputLimitRejection(code + ' ' + message)) {
-    throw new AgentBudgetError('input');
+  if ([400, 413, 422].includes(status) && !isContentRejection(code + ' ' + message)) {
+    const allowance = rejectedOutputAllowance(message);
+    if (allowance !== undefined || isInputLimitRejection(code + ' ' + message)) {
+      throw new AgentBudgetError('input', { allowance });
+    }
   }
   const effortRejected = effort !== undefined && rejectsReasoningEffort(status, param, code, message, effort);
   const safeMessage = sanitizeAgentUpstreamDetail(message, redactInlineImages);
@@ -1069,6 +1073,12 @@ function checkAgentBudget(value: unknown, partial: boolean) {
   const filtered = Array.isArray(row?.choices) && row.choices.some(choice => objectValue(choice)?.finish_reason === 'content_filter');
   const detail = [error?.code, error?.type, row?.code, objectValue(response?.incomplete_details)?.reason,
     row?.type === 'error' ? row.message : '', failure].map(scalarString).join(' ');
+  const inputRejection = () => {
+    const output = response?.output;
+    const generated = partial || hasUsableAgentReply(value) || extractChatTokenUsage(response)?.outputTokens
+      || Array.isArray(output) && output.length > 0;
+    return new AgentBudgetError('input', generated ? undefined : {});
+  };
   if (filtered || isContentRejection(detail)) {
     throw new CloudAiError('provider_content_rejected', '上游服务拒绝处理此内容', 400);
   }
@@ -1084,7 +1094,7 @@ function checkAgentBudget(value: unknown, partial: boolean) {
         return entry?.type === 'message' && Array.isArray(entry.content)
           && entry.content.every(part => !scalarString(objectValue(part)?.text) && !scalarString(objectValue(part)?.refusal));
       });
-      if (!partial && incomplete && noReply && isInputLimitRejection(detail)) throw new AgentBudgetError('input');
+      if (!partial && incomplete && noReply && isInputLimitRejection(detail)) throw inputRejection();
       // A zero-token empty envelope without an upper-limit reason is still
       // eligible for the existing no-output channel fallback.
       if (incomplete && !partial && output.length === 0 && objectValue(response?.usage)?.output_tokens === 0
@@ -1101,7 +1111,7 @@ function checkAgentBudget(value: unknown, partial: boolean) {
     }
   }
   if (failure || error || row?.type === 'error' || row?.type === 'response.failed' || row?.type === 'response.cancelled') {
-    if (!partial && isInputLimitRejection(detail)) throw new AgentBudgetError('input');
+    if (!partial && isInputLimitRejection(detail)) throw inputRejection();
   }
 }
 
@@ -1500,7 +1510,7 @@ async function requestAgentCompletionFromProvider(
     geminiMessages: () => Promise<unknown[]>;
     canonicalModelKey: string;
     chatProtocol: ChatProtocol;
-    outputLimit?: number | undefined;
+    capacity?: ChatCapacity | undefined;
     tools?: unknown[] | undefined;
     toolChoice?: unknown;
     reasoningEffort?: ReasoningEffort | undefined;
@@ -1523,18 +1533,36 @@ async function requestAgentCompletionFromProvider(
   );
   const inlineImages = usesGeminiImageTransport(model) || usesGeminiImageTransport(input.canonicalModelKey);
   const messages = inlineImages ? await input.geminiMessages() : input.messages;
-  const { result } = await requestStreamingCompletion(
+  const initial = prepareChatContext(messages, input.tools, input.toolChoice, input.capacity);
+  let observed = false;
+  const send = (plan: typeof initial) => requestStreamingCompletion(
     provider,
     model,
     input.chatProtocol === 'responses'
-      ? buildResponsesBody({ ...input, messages })
-      : buildAgentProviderRequestBody({ ...input, messages }),
-    options,
+      ? buildResponsesBody({ ...input, ...plan })
+      : buildAgentProviderRequestBody({ ...input, ...plan }),
+    { ...options, onModelEvents: async events => {
+      if (events.length) observed = true;
+      await options?.onModelEvents?.(events);
+    } },
     attempt,
     inlineImages,
     input.chatProtocol,
     input.reasoningEffort,
   );
+  const { result } = await send(initial).catch(async (error: unknown) => {
+    if (!(error instanceof AgentBudgetError) || !error.rejection || observed || input.usageContext !== 'chat') throw error;
+    options?.signal?.throwIfAborted();
+    // The gateway can report the exact remaining allowance. Otherwise reduce
+    // history once. Reuse the request, reservation, model, tools and effort.
+    const { allowance } = error.rejection;
+    if (allowance && initial.outputLimit && allowance < initial.outputLimit) {
+      return send({ ...initial, outputLimit: allowance });
+    }
+    const reduced = prepareChatContext(initial.messages, input.tools, input.toolChoice, input.capacity, true);
+    if (reduced.messages === initial.messages) throw error;
+    return send({ ...reduced, outputLimit: initial.outputLimit ?? reduced.outputLimit });
+  });
   const providerFailure = providerFailureMessage(result);
   if (providerFailure) {
     throw new CloudAiError(
@@ -2153,19 +2181,21 @@ export async function executeWalletAgentChat(
       throw new CloudAiError('provider_unavailable', '当前没有可用的 Agent 渠道', 503);
     }
     const failures: string[] = [];
-    const outputLimit = usageContext === 'chat' && canonicalModel
-      ? chatOutputLimit(await resolveRouteCapacity(prisma, canonicalModelKey, canonicalModel.capabilities,
-        providerAttempts.map(({ provider, route }) => ({
-          channelId: provider.id,
-          upstreamModelId: route?.upstreamModelId ?? legacyUpstreamModelForCanonical(canonicalModelKey, 'chat'),
-          override: route?.capabilitiesOverride,
-        }))))
+    const capacities = usageContext === 'chat' && canonicalModel
+      ? await resolveChatRouteCapacities(prisma, canonicalModel.capabilities, providerAttempts.map(({ provider, route }) => ({
+        channelId: provider.id,
+        upstreamModelId: route?.upstreamModelId ?? legacyUpstreamModelForCanonical(canonicalModelKey, 'chat'),
+        override: route?.capabilitiesOverride,
+        metadata: route?.metadata,
+      })))
       : undefined;
     let result: unknown;
     let requestAttempt = 0;
     // Try distinct configured channels first. A transient failure rejoins at
     // the end of the queue, behind any other available channel.
-    const pending = providerAttempts.map(attempt => ({ ...attempt, retries: 0, retryAfterMs: 0 }));
+    const pending = providerAttempts.map((attempt, index) => ({
+      ...attempt, capacity: capacities?.[index], retries: 0, retryAfterMs: 0,
+    }));
     if (options?.task && canonicalModel && pending.length > 1) {
       const previous = await previousUnconfirmedChannel(prisma, input.userId, input.clientRequestId, canonicalModel.id);
       if (previous) {
@@ -2205,7 +2235,7 @@ export async function executeWalletAgentChat(
       const initialModel = modelCandidates[0];
       const providerAttemptInput = {
         ...providerInput,
-        outputLimit,
+        capacity: attempt.capacity,
         ...(initialModel && { model: initialModel }),
         chatProtocol: resolveChatProtocol(canonicalModel?.capabilities, providerRoute?.capabilitiesOverride),
       };

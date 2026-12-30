@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import type { PrismaClient } from '@prisma/client';
 import { describe, expect, it, vi } from 'vitest';
 import { getModelContextCapacity, projectModelContext, readModelCapacity } from '../src/modules/ai/model-context.js';
-import { chatOutputLimit } from '../src/modules/ai/model-capacity.js';
+import { resolveChatRouteCapacities } from '../src/modules/ai/model-capacity.js';
 import { normalizeModelCapabilities, normalizePublicModelCapabilities } from '../src/modules/ai/model-catalog.js';
 import { chatModelSettings, resolveChatProtocol } from '../src/modules/ai/reasoning-effort.js';
 import { upstreamContextMetadata } from '../src/modules/ai/upstream-sync.js';
@@ -108,11 +108,6 @@ describe('explicit model context capacity', () => {
       { key: 'b', override: null, discovery: null },
     ]);
     expect(limits).toMatchObject({ contextWindowTokens: 32000, maxOutputTokens: 6000 });
-    expect(chatOutputLimit(limits)).toBe(6000);
-    expect(chatOutputLimit({ contextWindowTokens: 32000 })).toBe(8000);
-    expect(chatOutputLimit({ contextWindowTokens: 272000 })).toBe(32768);
-    expect(chatOutputLimit({ contextWindowTokens: null })).toBeUndefined();
-    expect(chatOutputLimit({ contextWindowTokens: 3000 })).toBe(2999);
   });
   it('refuses a partial discovery window unless a canonical declaration covers the unknown route', () => {
     const routes = [{ key: 'a', override: null, discovery: 256000 }, { key: 'b', override: null, discovery: null }];
@@ -135,6 +130,10 @@ describe('explicit model context capacity', () => {
     expect(readModelCapacity(upstreamContextMetadata({ context_length: 262144, max_output_tokens: 8192 }), true))
       .toEqual({ contextWindowTokens: 262144, maxOutputTokens: 8192 });
     expect(readModelCapacity(upstreamContextMetadata({ context: 128000 }), true).contextWindowTokens).toBe(128000);
+    expect(readModelCapacity(upstreamContextMetadata({ context: '272000', top_provider: { max_completion_tokens: '72000' } }), true))
+      .toEqual({ contextWindowTokens: 272000, maxOutputTokens: 72000 });
+    expect(readModelCapacity(upstreamContextMetadata({ max_tokens: 8192, capabilities: { max_completion_tokens: 96000 } }), true))
+      .toEqual({ contextWindowTokens: undefined, maxOutputTokens: 96000 });
   });
   it('publishes only optional explicit canonical capacity fields and preserves pricing data', () => {
     const tiers = [{ maxInputTokens: 272000 }];
@@ -146,6 +145,61 @@ describe('explicit model context capacity', () => {
 });
 
 describe('read-only catalog capacity resolution', () => {
+  it('dispatches with each route’s declared limits in attempt order and keeps the desktop fallback minimum', async () => {
+    const primary = route('z-primary');
+    const backup = route('a-backup', { maxOutputTokens: 16384 });
+    const capacities = { contextWindowTokens: 272000, maxOutputTokens: 272000 };
+    const f = fixture(capacities, [primary, backup]);
+    f.discoveries.push({ channelId: backup.channelId, upstreamModelId: backup.upstreamModelId,
+      context: { context_length: '128000', max_completion_tokens: '8192' } });
+    const routes = [primary, backup].map(({ channelId, upstreamModelId, capabilitiesOverride }) =>
+      ({ channelId, upstreamModelId, override: capabilitiesOverride }));
+    expect(await resolveChatRouteCapacities(f.db, capacities, routes)).toEqual([
+      capacities, { contextWindowTokens: 128000, maxOutputTokens: 8192 },
+    ]);
+    expect(f.prisma.aiUpstreamDiscovery.findMany).toHaveBeenCalledOnce();
+    expect(await getModelContextCapacity(f.db, 'selected-chat')).toMatchObject({ contextWindowTokens: 128000, maxOutputTokens: 8192 });
+  });
+  it('does not derive output limits from a window, a model name, pricing or request defaults', async () => {
+    const f = fixture();
+    const base = { channelId: 'private', upstreamModelId: 'chat-1m', override: null };
+    const entries = [base, { ...base, override: { contextWindowTokens: 32768 } },
+      { ...base, override: { maxOutputTokens: 64000 } }];
+    const unrelated = { max_tokens: 8192, maxInputTokens: 88000, contextTiers: [{ maxInputTokens: 272000 }] };
+    f.discoveries.push({ ...base, context: unrelated });
+    expect(await resolveChatRouteCapacities(f.db, unrelated, entries)).toEqual([
+      { contextWindowTokens: null }, { contextWindowTokens: 32768 }, { contextWindowTokens: null, maxOutputTokens: 64000 },
+    ]);
+  });
+  it.each(['MANAGED', 'LEGACY'])('prefers the latest %s route snapshot to stale discovery without exposing raw fields', async mode => {
+    const primary = { ...route('mapped'), metadata: { raw: {
+      id: 'models/upstream-mapped', context: { context_length: '272000' },
+      capabilities: { max_output_tokens: '272000' }, privateData: 'unpublished',
+    } } };
+    const f = fixture({}, [primary], mode);
+    f.discoveries.push({ channelId: primary.channelId, upstreamModelId: primary.upstreamModelId,
+      context: { context_length: 32768, max_output_tokens: 8192 } });
+    const limits = { contextWindowTokens: 272000, maxOutputTokens: 272000 };
+    expect(await resolveChatRouteCapacities(f.db, {}, [{ ...primary, override: null }])).toEqual([limits]);
+    const descriptor = await getModelContextCapacity(f.db, 'selected-chat', true);
+    expect(descriptor).toMatchObject({ ...limits, source: 'discovery' });
+    expect(JSON.stringify(descriptor)).not.toMatch(/private|unpublished|upstream|raw/);
+    expect(f.prisma.aiUpstreamDiscovery.findMany).not.toHaveBeenCalled();
+  });
+  it('uses exact upstream identities and does not carry old limits into a fresh partial sync', async () => {
+    const f = fixture({ maxOutputTokens: 272000 });
+    const base = { channelId: 'shared', upstreamModelId: 'new', override: null };
+    f.discoveries.push({ ...base, context: { context_length: 180000, max_output_tokens: 8192 } });
+    expect(await resolveChatRouteCapacities(f.db, f.model.capabilities, [
+      { ...base, metadata: { raw: { id: 'new', context_length: 200000 } } },
+      { ...base, metadata: { raw: { id: 'old', max_output_tokens: 2000 } } },
+      { ...base, upstreamModelId: 'other', override: { maxOutputTokens: 96000 } },
+    ])).toEqual([
+      { contextWindowTokens: 200000, maxOutputTokens: 272000 },
+      { contextWindowTokens: 180000, maxOutputTokens: 8192 },
+      { contextWindowTokens: null, maxOutputTokens: 96000 },
+    ]);
+  });
   it('resolves aliases and automatic selection using the real catalog resolvers', async () => {
     const f = fixture({ contextWindowTokens: 256000 });
     expect(await getModelContextCapacity(f.db, 'known-alias')).toMatchObject({ canonicalModelId: 'selected-chat', contextWindowTokens: 256000 });

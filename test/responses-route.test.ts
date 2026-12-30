@@ -88,24 +88,123 @@ const chat = () => Response.json({ choices: [{ message: { role: 'assistant', con
   usage: { prompt_tokens: 13, completion_tokens: 5, total_tokens: 18 } });
 
 describe('wallet chat over configured provider protocols', () => {
-  it.each(['responses', 'chat_completions'] as const)('sets a bounded output ceiling for %s with no model-name checks', async protocol => {
+  it.each(['responses', 'chat_completions'] as const)('honors the actual model window instead of the desktop history reserve (%s)', async protocol => {
     const fx = fixture(protocol, () => protocol === 'responses' ? stream(completed) : chat());
-    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000 });
-    if (protocol === 'responses') Object.assign(fx.model.routes[0]!.capabilitiesOverride, { maxOutputTokens: 16000 });
-    await executeWalletAgentChat(fx.prisma, input);
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 272000 });
+    Object.assign(fx.model.routes[1]!.capabilitiesOverride, { maxOutputTokens: 8192 });
+    await executeWalletAgentChat(fx.prisma, { ...input, messages: [{ role: 'user', content: '中文内容'.repeat(2700) }] });
     const body = fx.calls[0]!.body;
-    if (protocol === 'responses') expect(body).toMatchObject({ max_output_tokens: 16000 });
-    else expect(body).toMatchObject({ max_completion_tokens: 32768 });
+    const limit = protocol === 'responses' ? body.max_output_tokens : body.max_completion_tokens;
+    expect(limit).toBeGreaterThan(260000);
+    expect(limit).toBeLessThan(261201);
     expect(body).not.toHaveProperty('outputLimit');
+    expect(body).not.toHaveProperty('capacity');
+  });
+  it('does not invent a maximum from a window, and uses the native maximum even with an unknown window', async () => {
+    const windowOnly = fixture('chat_completions', chat);
+    Object.assign(windowOnly.model.capabilities, { contextWindowTokens: 272000 });
+    await executeWalletAgentChat(windowOnly.prisma, input);
+    expect(windowOnly.calls[0]!.body).not.toHaveProperty('max_completion_tokens');
+    const outputOnly = fixture('responses', () => stream(completed));
+    Object.assign(outputOnly.model.capabilities, { maxOutputTokens: 131072 });
+    await executeWalletAgentChat(outputOnly.prisma, input);
+    expect(outputOnly.calls[0]!.body.max_output_tokens).toBe(131072);
+  });
+  it('uses each route’s settings when falling back and never rewrites effort', async () => {
+    const fx = fixture('responses', n => n === 1 ? new Response(null, { status: 504 }) : chat());
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 128000 });
+    Object.assign(fx.model.routes[0]!, { metadata: { raw: { id: 'upstream-primary', max_output_tokens: 96000 } } });
+    Object.assign(fx.model.routes[1]!.capabilitiesOverride, { maxOutputTokens: 8192 });
+    await executeWalletAgentChat(fx.prisma, { ...input, reasoningEffort: 'ultra' });
+    expect(fx.calls).toMatchObject([
+      { body: { max_output_tokens: 96000, reasoning: { effort: 'ultra' } } },
+      { body: { max_completion_tokens: 8192, reasoning_effort: 'ultra' } },
+    ]);
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
   });
   it('negotiates a legacy output parameter only when the gateway explicitly rejects the modern field', async () => {
     const fx = fixture('chat_completions', i => i === 1
       ? Response.json({ error: { param: 'max_completion_tokens', code: 'unsupported_parameter' } }, { status: 400 }) : chat());
-    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000 });
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 128000 });
     await executeWalletAgentChat(fx.prisma, input);
-    expect(fx.calls[1]!.body).toMatchObject({ max_tokens: 32768 });
+    expect(fx.calls[1]!.body).toMatchObject({ max_tokens: 128000 });
     expect(fx.calls[1]!.body).not.toHaveProperty('max_completion_tokens');
     expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+  });
+  it('compacts history before sending, without editing the current prompt, tool pairing or original messages', async () => {
+    const fx = fixture('chat_completions', chat);
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 8000, maxOutputTokens: 6000 });
+    const messages = [{ role: 'system', content: 'rules' }, ...input.messages.slice(0, 2),
+      { role: 'tool', tool_call_id: 'call_1', content: 'head' + '旧'.repeat(9000) + 'tail' },
+      { role: 'user', content: 'keep this input' }];
+    const original = structuredClone(messages);
+    await executeWalletAgentChat(fx.prisma, { ...input, messages });
+    expect(fx.calls).toHaveLength(1);
+    expect(fx.calls[0]!.body).toMatchObject({ tools: input.tools, max_completion_tokens: 6000,
+      messages: [original[0], original[1], original[2], { role: 'tool', tool_call_id: 'call_1',
+        content: expect.stringMatching(/^head.*已压缩.*tail$/s) }, original[4]] });
+    expect(messages).toEqual(original);
+  });
+  it.each(['chat_completions', 'responses'] as const)('recovers a rejected context once in the same wallet request (%s)', async protocol => {
+    const fx = fixture(protocol, i => i === 1
+      ? Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })
+      : protocol === 'responses' ? stream(completed) : chat());
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 96000 });
+    await executeWalletAgentChat(fx.prisma, { ...input, messages: [
+      { role: 'user', content: 'old' }, { role: 'assistant', content: 'history '.repeat(700) }, ...input.messages,
+    ] });
+    expect(fx.calls).toHaveLength(2);
+    expect(fx.calls[1]!.url).toEqual(fx.calls[0]!.url);
+    const reduced = JSON.stringify(fx.calls[1]!.body);
+    expect(reduced.length).toBeLessThan(JSON.stringify(fx.calls[0]!.body).length);
+    expect(reduced).toContain('Inspect this output.');
+    expect(reduced).toContain('call_1');
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+    expect(fx.settle).toHaveBeenCalledOnce();
+  });
+  it.each(['input', 'output'] as const)('never loops or repurchases a consumed generation on %s errors', async kind => {
+    const fx = fixture('chat_completions', () => kind === 'input'
+      ? stream({ type: 'error', error: { code: 'context_length_exceeded' } })
+      : Response.json({ choices: [{ message: { content: '' }, finish_reason: 'length' }],
+        usage: { completion_tokens: 8192, completion_tokens_details: { reasoning_tokens: 8192 } } }));
+    await expect(executeWalletAgentChat(fx.prisma, { ...input, messages: [
+      { role: 'assistant', content: 'history '.repeat(3000) }, ...input.messages,
+    ] })).rejects.toMatchObject({ code: 'agent_' + kind + '_limit' });
+    expect(fx.calls).toHaveLength(kind === 'input' ? 2 : 1);
+    expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
+  });
+  it.each([
+    ['This model’s maximum context length is 272000 tokens. You requested 273000 tokens (10900 in the messages, 262100 in the completion)', 261100],
+    ['max_tokens must be <= 64000', 64000],
+  ] as const)('uses the explicit provider allowance on a rejected request: %s', async (message, available) => {
+    const fx = fixture('chat_completions', n => n === 1 ? Response.json({ error: { message } }, { status: 400 }) : chat());
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 272000 });
+    await executeWalletAgentChat(fx.prisma, input);
+    expect(fx.calls).toHaveLength(2);
+    expect(fx.calls[1]!.body).toEqual({ ...fx.calls[0]!.body, max_completion_tokens: available });
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+  });
+  it('passes through a large successful answer beyond 32768 tokens and settles once', async () => {
+    const answer = '完整回答'.repeat(14000);
+    const fx = fixture('chat_completions', () => Response.json({
+      choices: [{ message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10900, completion_tokens: 56000 },
+    }));
+    Object.assign(fx.model.capabilities, { contextWindowTokens: 272000, maxOutputTokens: 272000 });
+    const result = await executeWalletAgentChat(fx.prisma, input);
+    expect(JSON.stringify(result)).toContain(answer);
+    expect(fx.calls).toHaveLength(1);
+    expect(fx.ledger).toEqual(['RESERVE', 'CHARGE']);
+  });
+  it('does not retry an overflow after the stream already yielded content', async () => {
+    const fx = fixture('responses', () => stream(delta, { type: 'response.failed', response: {
+      error: { code: 'context_length_exceeded', message: 'input too long' },
+    } }));
+    await expect(executeWalletAgentChat(fx.prisma, { ...input, messages: [
+      { role: 'assistant', content: 'history '.repeat(3000) }, ...input.messages,
+    ] })).rejects.toBeDefined();
+    expect(fx.calls).toHaveLength(1);
+    expect(fx.ledger).toEqual(['RESERVE', 'RELEASE']);
   });
   it.each(['json', 'reasoning-stream', 'responses', 'incomplete-tool', 'reasoning-stop'] as const)(
     'releases the hold and never repurchases an exhausted turn (%s)', async kind => {

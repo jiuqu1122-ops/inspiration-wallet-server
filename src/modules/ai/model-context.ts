@@ -13,11 +13,16 @@ export async function getModelContextCapacity(prisma: PrismaClient, selectedMode
   const { model } = resolved;
   const routes = model.routingMode === 'MANAGED'
     ? resolved.enabledRoutes.filter(route => route.channelId && route.channel).map(route => ({
-      channelId: route.channelId!, upstreamModelId: route.upstreamModelId, override: route.capabilitiesOverride,
+      channelId: route.channelId!, upstreamModelId: route.upstreamModelId, override: route.capabilitiesOverride, metadata: route.metadata,
     }))
     : (await prisma.aiProviderChannel.findMany({ where: { status: 'ACTIVE', capabilities: { has: 'LLM' } }, select: { id: true } })).map(channel => {
       const route = resolved.enabledRoutes.find(route => route.channelId === channel.id);
-      return { channelId: channel.id, upstreamModelId: route?.upstreamModelId ?? legacyUpstreamModelForCanonical(model.canonicalModelKey, 'chat'), override: route?.capabilitiesOverride };
+      return {
+        channelId: channel.id,
+        upstreamModelId: route?.upstreamModelId ?? legacyUpstreamModelForCanonical(model.canonicalModelKey, 'chat'),
+        override: route?.capabilitiesOverride,
+        metadata: route?.metadata,
+      };
     });
   if (!routes.length) throw new ModelCatalogError('MODEL_ROUTE_NOT_AVAILABLE', 'No operational Chat route is available', 503);
   const capacity = await resolveRouteCapacity(prisma, model.canonicalModelKey, model.capabilities, routes);

@@ -9,7 +9,7 @@ vi.mock('../src/modules/ai/catalog-seed.js', () => ({
   ensureAiCatalogSeeded: vi.fn(async () => true),
 }));
 
-import { executeWalletImageGeneration } from '../src/modules/ai/image-service.js';
+import { executeWalletImageGeneration, waitForGeneratedImageResultStorageMirrors } from '../src/modules/ai/image-service.js';
 import { executeWalletAgentChat } from '../src/modules/ai/service.js';
 import { sanitizeTaskError } from '../src/modules/ai/task-service.js';
 
@@ -79,7 +79,9 @@ function walletTransaction(requestId: string) {
   return { transaction, getRequest: () => requestRow };
 }
 
-afterEach(() => {
+afterEach(async () => {
+  // A previous generation's background upload must finish against its own mock.
+  await waitForGeneratedImageResultStorageMirrors();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -605,6 +607,7 @@ describe('managed canonical route identity', () => {
     expect(fetchMock.mock.calls.some(([source]) => (
       /\/v1\/images\/(?:generations|edits)/.test(String(source))
     ))).toBe(false);
+    await waitForGeneratedImageResultStorageMirrors();
     expect(storageService.uploadMedia).toHaveBeenCalledTimes(1);
     expect(getRequest()).toMatchObject({
       canonicalModelId: model.id,
